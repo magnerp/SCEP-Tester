@@ -1,126 +1,80 @@
-using System.Security.Cryptography;
-using System.Security.Cryptography.X509Certificates;
-using System.Text;
+using Org.BouncyCastle.Asn1;
+using Org.BouncyCastle.Asn1.Pkcs;
+using Org.BouncyCastle.Asn1.X509;
+using Org.BouncyCastle.Crypto.Operators;
+using Org.BouncyCastle.Math;
+using Org.BouncyCastle.Pkcs;
+using Org.BouncyCastle.Security;
+using Org.BouncyCastle.X509;
 
 namespace ScepTester;
 
-public class CryptoService
+public static class CryptoService
 {
-    public RSA GenerateKey(int keySize)
+    /// <summary>
+    /// Builds a PKCS#10 CSR for <paramref name="key"/>, signed with that key.
+    ///
+    /// The challenge password goes into the CSR's attributes as a PKCS#9
+    /// challengePassword (a single UTF8String in a single SET), which is where
+    /// RFC 8894 expects it; the outer CMS envelope then keeps it confidential.
+    /// </summary>
+    public static Pkcs10CertificationRequest CreateCsr(
+        X509Name subject,
+        KeyPairInfo key,
+        IReadOnlyList<GeneralName> subjectAltNames,
+        string? challengePassword,
+        SecureRandom random)
     {
-        var rsa = RSA.Create(keySize);
-        return rsa;
-    }
-
-    public byte[] CreateCsr(
-        RSA key,
-        string subject,
-        string? dns = null,
-        string? upn = null,
-        string? challengePassword = null)
-    {
-        var distinguishedName = new X500DistinguishedName(subject);
-
-        var request = new CertificateRequest(
-            distinguishedName,
-            key,
-            HashAlgorithmName.SHA256,
-            RSASignaturePadding.Pkcs1);
-
-        if (!string.IsNullOrEmpty(dns))
-        {
-            var san = new SubjectAlternativeNameBuilder();
-            san.AddDnsName(dns);
-
-            request.CertificateExtensions.Add(san.Build());
-        }
+        var attributes = new Asn1EncodableVector();
 
         if (!string.IsNullOrEmpty(challengePassword))
         {
-            // PKCS#10 (RFC 2986) / PKCS#9 (RFC 2985) challengePassword attribute,
-            // embedded directly in the CSR's CertificationRequestInfo.attributes
-            // field. This is what RFC 8894 actually means when it says the
-            // challenge password "must be included in the challengePassword
-            // field of the CSR" - it needs to live inside the request itself
-            // (where the outer CMS encryption then protects it), not only as a
-            // signed attribute on the outer SCEP envelope. Many RAs (including
-            // AppViewX, evidently) validate specifically against this copy.
-            //
-            // CertificateRequest.OtherRequestAttributes expects each
-            // AsnEncodedData's Oid to be the attribute type, and RawData to be
-            // just the single AttributeValue - CreateSigningRequest wraps that
-            // itself into "SET OF AttributeValue" together with the Oid to form
-            // the full Attribute SEQUENCE. Wrapping RawData in our own SET OF
-            // here produces a SET-within-a-SET, which is malformed and was
-            // rejected/misread by the RA.
-            var writer = new System.Formats.Asn1.AsnWriter(System.Formats.Asn1.AsnEncodingRules.DER);
-            writer.WriteCharacterString(
-                System.Formats.Asn1.UniversalTagNumber.UTF8String,
-                challengePassword);
-
-            var challengePasswordOid = new Oid("1.2.840.113549.1.9.7", "challengePassword");
-            request.OtherRequestAttributes.Add(new AsnEncodedData(challengePasswordOid, writer.Encode()));
+            attributes.Add(new AttributePkcs(
+                PkcsObjectIdentifiers.Pkcs9AtChallengePassword,
+                new DerSet(new DerUtf8String(challengePassword))));
         }
 
-        // FIX: correct modern CSR export
-        return request.CreateSigningRequest();
+        if (subjectAltNames.Count > 0)
+        {
+            var extensions = new X509ExtensionsGenerator();
+            extensions.AddExtension(
+                X509Extensions.SubjectAlternativeName,
+                false,
+                new GeneralNames(subjectAltNames.ToArray()));
+
+            attributes.Add(new AttributePkcs(
+                PkcsObjectIdentifiers.Pkcs9AtExtensionRequest,
+                new DerSet(extensions.Generate())));
+        }
+
+        return new Pkcs10CertificationRequest(
+            new Asn1SignatureFactory(key.SignatureAlgorithm, key.PrivateKey, random),
+            subject,
+            key.PublicKey,
+            DerSet.FromVector(attributes));
     }
 
     /// <summary>
-    /// Builds a throwaway self-signed certificate over the same key/subject/SAN
-    /// as the CSR. SCEP requires the outer PKCSReq SignedData to be signed by
-    /// *some* certificate identifying the requester - since we don't have an
-    /// enrolled cert yet, RFC 8894 says to use a locally generated self-signed
-    /// one. This is NOT the certificate that gets issued - it only exists to
-    /// carry our public key/identity for the duration of the enrollment
-    /// handshake (the RA uses it to verify our signature and as the encryption
-    /// target for its response).
+    /// Builds a short-lived self-signed certificate. SCEP needs the request to
+    /// be signed by *some* certificate; before enrollment the client has none,
+    /// so RFC 8894 has it use a self-signed one. This certificate is never
+    /// issued or kept - it only identifies the requester during the exchange,
+    /// and the CA encrypts its response to this certificate's key.
     /// </summary>
-    public X509Certificate2 CreateSelfSignedIdentity(
-        RSA key,
-        string subject,
-        string? dns = null)
+    public static X509Certificate CreateSelfSigned(X509Name subject, KeyPairInfo key, SecureRandom random)
     {
-        var distinguishedName = new X500DistinguishedName(subject);
+        var serialBytes = new byte[16];
+        random.NextBytes(serialBytes);
+        serialBytes[0] &= 0x7F; // keep the serial number positive
 
-        var request = new CertificateRequest(
-            distinguishedName,
-            key,
-            HashAlgorithmName.SHA256,
-            RSASignaturePadding.Pkcs1);
+        var generator = new X509V3CertificateGenerator();
+        generator.SetSerialNumber(new BigInteger(1, serialBytes));
+        generator.SetIssuerDN(subject);
+        generator.SetSubjectDN(subject);
+        generator.SetNotBefore(DateTime.UtcNow.AddMinutes(-5));
+        generator.SetNotAfter(DateTime.UtcNow.AddDays(1));
+        generator.SetPublicKey(key.PublicKey);
 
-        if (!string.IsNullOrEmpty(dns))
-        {
-            var san = new SubjectAlternativeNameBuilder();
-            san.AddDnsName(dns);
-
-            request.CertificateExtensions.Add(san.Build());
-        }
-
-        var notBefore = DateTimeOffset.UtcNow.AddMinutes(-5);
-        var notAfter = DateTimeOffset.UtcNow.AddDays(1);
-
-        return request.CreateSelfSigned(notBefore, notAfter);
-    }
-
-    public string ExportPemCsr(byte[] csrDer)
-    {
-        var builder = new StringBuilder();
-        builder.AppendLine("-----BEGIN CERTIFICATE REQUEST-----");
-        builder.AppendLine(Convert.ToBase64String(csrDer, Base64FormattingOptions.InsertLineBreaks));
-        builder.AppendLine("-----END CERTIFICATE REQUEST-----");
-        return builder.ToString();
-    }
-
-    public string ExportPemPrivateKey(RSA rsa)
-    {
-        var key = rsa.ExportRSAPrivateKey();
-        var builder = new StringBuilder();
-
-        builder.AppendLine("-----BEGIN RSA PRIVATE KEY-----");
-        builder.AppendLine(Convert.ToBase64String(key, Base64FormattingOptions.InsertLineBreaks));
-        builder.AppendLine("-----END RSA PRIVATE KEY-----");
-
-        return builder.ToString();
+        return generator.Generate(new Asn1SignatureFactory(key.SignatureAlgorithm, key.PrivateKey, random));
     }
 }

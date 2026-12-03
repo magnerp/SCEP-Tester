@@ -1,33 +1,43 @@
 using Org.BouncyCastle.Asn1;
 using Org.BouncyCastle.Asn1.Cms;
-using Org.BouncyCastle.Asn1.Pkcs;
 
 namespace ScepTester;
 
 public static class ScepAttributes
 {
+    /// <summary>
+    /// The SCEP signed attributes for an outgoing pkiMessage. contentType,
+    /// signingTime and messageDigest are added by BouncyCastle's signer.
+    /// </summary>
     public static AttributeTable Build(
+        string messageType,
         string transactionId,
-        string challengePassword,
-        byte[] senderNonce)
+        byte[] senderNonce,
+        string? challengePassword)
     {
         var v = new Asn1EncodableVector();
 
         v.Add(new Org.BouncyCastle.Asn1.Cms.Attribute(
-            PkcsObjectIdentifiers.Pkcs9AtChallengePassword,
-            new DerSet(new DerUtf8String(challengePassword))));
+            ScepOids.ScepMessageType,
+            new DerSet(new DerPrintableString(messageType))));
 
         v.Add(new Org.BouncyCastle.Asn1.Cms.Attribute(
-            new DerObjectIdentifier("2.16.840.1.113733.1.9.7"),
+            ScepOids.ScepTransactionId,
             new DerSet(new DerPrintableString(transactionId))));
 
         v.Add(new Org.BouncyCastle.Asn1.Cms.Attribute(
-            new DerObjectIdentifier("2.16.840.1.113733.1.9.5"),
+            ScepOids.ScepSenderNonce,
             new DerSet(new DerOctetString(senderNonce))));
 
-        v.Add(new Org.BouncyCastle.Asn1.Cms.Attribute(
-            new DerObjectIdentifier("2.16.840.1.113733.1.9.2"),
-            new DerSet(new DerPrintableString("19"))));
+        // The challenge password belongs in the CSR (see CryptoService). It is
+        // also sent here, unencrypted but signed, because some servers read
+        // this copy instead.
+        if (!string.IsNullOrEmpty(challengePassword))
+        {
+            v.Add(new Org.BouncyCastle.Asn1.Cms.Attribute(
+                ScepOids.Pkcs9ChallengePassword,
+                new DerSet(new DerUtf8String(challengePassword))));
+        }
 
         return new AttributeTable(v);
     }

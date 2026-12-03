@@ -4,7 +4,6 @@ namespace ScepTester;
 
 public static class ScepOids
 {
-    // id-pkix
     public static readonly DerObjectIdentifier Pkcs9ChallengePassword =
         new("1.2.840.113549.1.9.7");
 
@@ -33,4 +32,22 @@ public static class ScepOids
     // signed attribute to carry a readable explanation alongside failInfo.
     public static readonly DerObjectIdentifier ScepFailInfoText =
         new("1.3.6.1.5.5.7.24.1");
+}
+
+/// <summary>SCEP messageType values (RFC 8894 section 3.2.1.2).</summary>
+public static class ScepMessageTypes
+{
+    public const string CertRep = "3";
+    public const string RenewalReq = "17";
+    public const string PkcsReq = "19";
+    public const string CertPoll = "20";
+
+    public static string Name(string messageType) => messageType switch
+    {
+        CertRep => "CertRep",
+        RenewalReq => "RenewalReq",
+        PkcsReq => "PKCSReq",
+        CertPoll => "CertPoll",
+        _ => $"messageType {messageType}"
+    };
 }

@@ -1,24 +1,29 @@
 # Windows SCEP Tester
 
-A small command-line client for testing certificate enrollment against a SCEP
-server (RFC 8894). It generates a key and CSR, sends a proper SCEP `PKCSReq`,
-and either saves the issued certificate or tells you why the server refused it.
+A command-line client for testing certificate enrollment against a SCEP server
+(RFC 8894). It can request a new certificate, renew an existing one, and poll
+the CA while a request waits for approval. It either saves the issued
+certificate or tells you why the server refused it.
 
 Built with .NET 8 and BouncyCastle.
 
 ## What it does
 
-1. Generates a 2048-bit RSA key and a PKCS#10 CSR (subject, optional DNS SAN,
-   and the challenge password embedded as a CSR attribute).
-2. Builds a temporary self-signed certificate over the same key to sign the
-   request, as RFC 8894 requires for a first enrollment.
-3. Fetches the CA/RA certificate with `GetCACert`.
-4. Encrypts the CSR to the CA/RA certificate (AES-128-CBC), signs the result,
-   and posts it with `PKIOperation`.
-5. Parses the `CertRep`:
+1. Reads the server's capabilities (`GetCACaps`) and CA/RA certificate(s) (`GetCACert`).
+2. Generates a key (RSA of any common size, EC, or ML-DSA) and a PKCS#10 CSR
+   with the subject, any DNS SANs, and the challenge password as a CSR attribute.
+3. Signs the request with:
+   - a temporary self-signed certificate over the new key (first enrollment), or
+   - a separate throwaway RSA key (`--rsa-transport`, needed for ML-DSA), or
+   - the certificate being renewed (`--renew`).
+4. Encrypts the CSR to the CA/RA certificate (AES-128-CBC, or Triple DES if the
+   server doesn't list AES), signs it and posts it as a `PKCSReq` or `RenewalReq`.
+5. If the CA answers `PENDING`, sends `CertPoll` requests until the certificate
+   is issued, rejected, or the poll timeout passes.
+6. Parses the `CertRep`:
    - on success, decrypts it and saves the issued certificate and its key;
-   - on failure or pending, prints `pkiStatus`, the decoded `failInfo` and any
-     reason text the server included.
+   - on failure, prints `pkiStatus`, the decoded `failInfo` and any reason
+     text the server included.
 
 ## Building
 
@@ -42,24 +47,110 @@ small exe with many DLLs next to it, delete `bin` and `obj` and publish again.
 ## Usage
 
 ```
-ScepTester.exe --url <scep-url> [--enroll --subject <dn> [options]]
+ScepTester.exe --url <url>                                Show the server's GetCACaps
+ScepTester.exe --url <url> --enroll --subject <dn> [...]  Enroll for a new certificate
+ScepTester.exe --url <url> --renew <cert> [...]           Renew an existing certificate
+ScepTester.exe --help                                     List all options
 ```
+
+### General options
 
 | Option | Description |
 |---|---|
 | `--url <url>` | SCEP endpoint. Required. |
-| `--enroll` | Perform an enrollment. Without it, the tool only prints the server's `GetCACaps` output. |
-| `--subject <dn>` | Certificate subject, e.g. `"CN=test-scep.local"`. Required with `--enroll`. |
-| `--dns <name>` | Adds a DNS Subject Alternative Name. |
+| `--enroll` | Request a new certificate. Without it (and without `--renew`), the tool only prints `GetCACaps`. |
+| `--subject <dn>` | Subject, e.g. `"CN=host.example.com,O=Example,C=US"`. Required for new enrollments. |
+| `--dns <name>` | DNS Subject Alternative Name. Repeat it for several names. |
 | `--challenge <password>` | SCEP challenge password. |
-| `--pfx <password>` | Save the issued certificate and key as a password-protected `issued.pfx` instead of a plain `issued.key`. |
+| `--pfx <password>` | Save the result as a password-protected `issued.pfx` instead of `issued.cer` plus an unencrypted `issued.key`. |
 | `--insecure` | Skip TLS certificate validation. For diagnosing connection problems only. |
+| `--verbose` | Extra debug output, including the challenge password's bytes and full error details. |
 
-Example:
+### Key options
+
+The default is RSA 2048.
+
+| Option | Description |
+|---|---|
+| `--key-type <type>` | `rsa`, `ec` or `ml-dsa`. |
+| `--key-size <bits>` | RSA key size, e.g. `2048`, `3072`, `4096`. Any multiple of 8 from 1024 to 16384 is accepted; below 2048 you'll get a warning. |
+| `--curve <curve>` | EC curve: `P-256` (default), `P-384` or `P-521`. Signed with SHA-256, SHA-384 or SHA-512 to match. |
+| `--ml-dsa-level <n>` | ML-DSA parameter set: `44`, `65` (default) or `87`. |
+| `--rsa-transport` | Sign the request with a separate throwaway RSA 2048 key instead of the new key. |
+
+**EC keys.** By default the request is signed with the EC key, so the CA has
+to accept ECDSA signatures and encrypt its response with ECDH. Many SCEP
+servers only handle RSA here. If yours fails with an EC key, add
+`--rsa-transport`: the CSR still contains (and is signed by) the EC key, but
+the SCEP envelope uses RSA.
+
+**ML-DSA keys.** ML-DSA can only sign, not decrypt, so `--rsa-transport` is
+switched on automatically for new ML-DSA enrollments. Very few SCEP servers
+support ML-DSA yet, so expect most to reject these requests.
+
+### Renewal
+
+`--renew` sends a `RenewalReq` signed by the certificate being renewed, as
+RFC 8894 describes. The CA encrypts its response to that certificate's key.
+
+| Option | Description |
+|---|---|
+| `--renew <file>` | The certificate to renew: PEM or DER, or a `.pfx`/`.p12` containing the certificate and key. |
+| `--renew-key <file>` | The certificate's unencrypted PEM private key. Not needed with a PFX. |
+| `--renew-password <pw>` | The PFX password. |
+| `--reuse-key` | Keep the existing key instead of generating a new one (RFC 8894 recommends a new key). |
+
+The subject and DNS names default to the existing certificate's; `--subject`
+and `--dns` override them. A new key follows the key options above, so you can
+also move to a different key type or size while renewing. The challenge
+password is optional for renewal.
+
+The tool's own output works as renewal input:
+
+```
+ScepTester.exe --url "https://scep.example.com/scep" --renew issued.cer --renew-key issued.key
+ScepTester.exe --url "https://scep.example.com/scep" --renew issued.pfx --renew-password "PfxPassword1" --pfx "NewPfxPassword1"
+```
+
+The server must support renewal. It should list `Renewal` in `GetCACaps`; the
+tool warns you if it doesn't.
+
+### Polling
+
+When the CA answers `PENDING` (for example, the request needs manual
+approval), the tool sends a `CertPoll` with the same transaction ID and
+signing certificate until the CA issues or rejects the certificate.
+
+| Option | Description |
+|---|---|
+| `--poll-interval <secs>` | Time between polls. Default 30. |
+| `--poll-timeout <secs>` | Stop polling after this long. Default 600 (10 minutes). |
+| `--no-poll` | Don't poll; report `PENDING` and exit. |
+
+Polling only happens while the tool is running. The keys exist only in memory,
+so you can't resume polling from a later run. If approval may take a long
+time, use a longer `--poll-timeout`.
+
+### Examples
 
 ```
 ScepTester.exe --url "https://scep.example.com/scep" --enroll --subject "CN=test-scep.local" --dns test-scep.local --challenge "secret" --pfx "PfxPassword1"
+
+ScepTester.exe --url "https://scep.example.com/scep" --enroll --subject "CN=test-scep.local" --challenge "secret" --key-size 4096
+
+ScepTester.exe --url "https://scep.example.com/scep" --enroll --subject "CN=test-scep.local" --challenge "secret" --key-type ec --curve P-384 --rsa-transport
+
+ScepTester.exe --url "https://scep.example.com/scep" --enroll --subject "CN=test-scep.local" --challenge "secret" --poll-interval 60 --poll-timeout 3600
 ```
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Certificate issued (or `GetCACaps` printed). |
+| 1 | Error: bad options, connection or HTTP failure, unreadable response. |
+| 2 | The CA rejected the request (`FAILURE`). |
+| 3 | Still pending when polling stopped. |
 
 ## Output files
 
@@ -68,14 +159,18 @@ All files are written to the current directory.
 | File | Contents |
 |---|---|
 | `csr.der` | The raw CSR, before encryption. |
-| `pkcsreq.der` | The full SCEP request that was sent. |
-| `certrep.der` | The server's raw response. |
+| `pkcsreq.der` | The request that was sent (`PKCSReq` or `RenewalReq`). |
+| `certrep.der` | The server's latest raw response. When polling, each response replaces the previous one. |
 | `issued.cer` | The issued certificate (PEM), on success. |
-| `issued.key` | The private key, **unencrypted** PEM, on success without `--pfx`. |
+| `issued.key` | The private key as **unencrypted** PKCS#8 PEM (`BEGIN PRIVATE KEY`), on success without `--pfx`. |
 | `issued.pfx` | Certificate and key, password-protected, on success with `--pfx`. |
 
 `issued.key` is not encrypted. Delete it when you are done testing, or use
 `--pfx`. The `.gitignore` keeps all of these files out of the repository.
+
+RSA and EC PFX files are written by .NET and import normally into the Windows
+certificate store. ML-DSA PFX files are written by BouncyCastle; Windows can't
+import ML-DSA keys yet, but other tools can read them.
 
 The `.der` files can be inspected with OpenSSL:
 
@@ -94,11 +189,20 @@ openssl req -inform DER -in csr.der -noout -text
 - **`CA/RA returned FAILURE`**: read the `Reason given by server` line; it
   usually names the problem directly (for example a challenge password
   mismatch).
+- **`The CA reported success, but its response couldn't be decrypted`**: the
+  server encrypted its response in a way the signing key can't open. With an EC
+  key, retry with `--rsa-transport`.
 
-## Notes
+## Notes and limitations
 
-- The tool prints the challenge password's length and hex bytes as debug
-  output, which helps catch hidden characters but means the password ends up
-  in your console history and logs.
-- Only RSA keys and the initial `PKCSReq` enrollment are supported; renewal
-  and `CertPoll` for pending requests are not implemented.
+- The challenge password is sent inside the encrypted CSR and also as a signed,
+  unencrypted attribute on the outer message, because some servers read that
+  copy. TLS still protects it in transit.
+- `--verbose` prints the challenge password's length and bytes, which helps
+  catch hidden characters but puts the password in your console history.
+- Requests can only be encrypted to an RSA CA/RA certificate.
+- If the CA encrypts its response with the challenge password
+  (`PasswordRecipientInfo`) rather than to the signing key, the tool can't
+  decrypt it.
+- Encrypted PEM keys aren't supported as renewal input; use a PFX instead.
+- Requests are sent with HTTP POST only.
