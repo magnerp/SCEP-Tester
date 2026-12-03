@@ -1,3 +1,4 @@
+using Org.BouncyCastle.Asn1;
 using Org.BouncyCastle.Cms;
 using Org.BouncyCastle.Crypto;
 using Org.BouncyCastle.Crypto.Operators;
@@ -46,7 +47,7 @@ public static class ScepMessageBuilder
         var envelopeGenerator = new CmsEnvelopedDataGenerator(random);
         envelopeGenerator.AddKeyTransRecipient(recipient);
 
-        var envelope = envelopeGenerator.Generate(new CmsProcessableByteArray(messageData), contentEncryptionOid);
+        var envelope = envelopeGenerator.Generate(new CmsProcessableByteArray(messageData), new DerObjectIdentifier(contentEncryptionOid));
         var envelopeBytes = envelope.ContentInfo.GetEncoded();
 
         // Step 2: sign the envelope.

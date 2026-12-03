@@ -140,7 +140,7 @@ internal sealed class TestPki
             }
 
             content = envelopeGenerator
-                .Generate(new CmsProcessableByteArray(CertsOnly(certificates ?? Array.Empty<X509Certificate>())), contentEncryptionOid)
+                .Generate(new CmsProcessableByteArray(CertsOnly(certificates ?? Array.Empty<X509Certificate>())), new DerObjectIdentifier(contentEncryptionOid))
                 .GetEncoded();
             encapsulate = true;
         }
