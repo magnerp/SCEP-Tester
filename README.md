@@ -64,6 +64,7 @@ ScepTester.exe --help                                     List all options
 | `--challenge <password>` | SCEP challenge password. |
 | `--pfx <password>` | Save the result as a password-protected `issued.pfx` instead of `issued.cer` plus an unencrypted `issued.key`. |
 | `--insecure` | Skip TLS certificate validation. For diagnosing connection problems only. |
+| `--out <folder>` | Where to create the per-request output folder. Default: the current folder. |
 | `--verbose` | Extra debug output, including the challenge password's bytes and full error details. |
 
 ### Key options
@@ -108,8 +109,8 @@ password is optional for renewal.
 The tool's own output works as renewal input:
 
 ```
-ScepTester.exe --url "https://scep.example.com/scep" --renew issued.cer --renew-key issued.key
-ScepTester.exe --url "https://scep.example.com/scep" --renew issued.pfx --renew-password "PfxPassword1" --pfx "NewPfxPassword1"
+ScepTester.exe --url "https://scep.example.com/scep" --renew scep-20261203-142200-test.local\issued.cer --renew-key scep-20261203-142200-test.local\issued.key
+ScepTester.exe --url "https://scep.example.com/scep" --renew scep-20261203-142200-test.local\issued.pfx --renew-password "PfxPassword1" --pfx "NewPfxPassword1"
 ```
 
 The server must support renewal. It should list `Renewal` in `GetCACaps`; the
@@ -118,14 +119,22 @@ tool warns you if it doesn't.
 ### Polling
 
 When the CA answers `PENDING` (for example, the request needs manual
-approval), the tool sends a `CertPoll` with the same transaction ID and
-signing certificate until the CA issues or rejects the certificate.
+approval), the tool polls with the same transaction ID and signing
+certificate until the CA issues or rejects the certificate.
 
 | Option | Description |
 |---|---|
 | `--poll-interval <secs>` | Time between polls. Default 30. |
 | `--poll-timeout <secs>` | Stop polling after this long. Default 600 (10 minutes). |
+| `--poll-method <method>` | `certpoll` (default) sends RFC 8894 `CertPoll` messages. `resend` re-sends the original `PKCSReq`/`RenewalReq` (same CSR and transaction ID) instead. |
 | `--no-poll` | Don't poll; report `PENDING` and exit. |
+
+`resend` is a workaround for servers whose `CertPoll` handling is broken.
+AppViewX, for example, has been seen answering `CertPoll` with a
+`ClassCastException` (`CertPollRequest cannot be cast to
+CertCreationRequest`). RFC 8894 only describes polling with `CertPoll`, so
+whether a server treats a re-sent request as a status check depends on the
+server.
 
 Polling only happens while the tool is running. The keys exist only in memory,
 so you can't resume polling from a later run. If approval may take a long
@@ -154,19 +163,33 @@ ScepTester.exe --url "https://scep.example.com/scep" --enroll --subject "CN=test
 
 ## Output files
 
-All files are written to the current directory.
+Each enrollment or renewal gets its own folder, named
+`scep-<date>-<time>-<CN>` (in the current folder, or under `--out`). The
+folder itself only holds the result; everything else from the exchange is in
+its `messages` subfolder, numbered in the order it happened:
 
-| File | Contents |
-|---|---|
-| `csr.der` | The raw CSR, before encryption. |
-| `pkcsreq.der` | The request that was sent (`PKCSReq` or `RenewalReq`). |
-| `certrep.der` | The server's latest raw response. When polling, each response replaces the previous one. |
-| `issued.cer` | The issued certificate (PEM), on success. |
-| `issued.key` | The private key as **unencrypted** PKCS#8 PEM (`BEGIN PRIVATE KEY`), on success without `--pfx`. |
-| `issued.pfx` | Certificate and key, password-protected, on success with `--pfx`. |
+```
+scep-20261203-142200-test-scep-new.local\
+    issued.cer                      issued certificate (PEM), on success
+    issued.key                      private key, on success without --pfx
+    issued.pfx                      certificate + key, on success with --pfx
+    messages\
+        01-GetCACaps.txt            server capabilities
+        02-GetCACert.der            CA/RA certificate(s) as returned
+        03-CSR.der                  the CSR, before encryption
+        04-PKCSReq.der              request sent (RenewalReq.der when renewing)
+        05-CertRep-PENDING.der      response, named by its status
+        06-CertPoll.der             poll sent (PKCSReq-resend.der with --poll-method resend)
+        07-CertRep-SUCCESS.der
+```
 
-`issued.key` is not encrypted. Delete it when you are done testing, or use
-`--pfx`. The `.gitignore` keeps all of these files out of the repository.
+Responses are named `CertRep-SUCCESS`, `-FAILURE`, `-PENDING`, `-EMPTY` or
+`-DECRYPT_FAILED`; a response that couldn't be parsed at all keeps the plain
+name `CertRep.der`.
+
+`issued.key` is unencrypted PKCS#8 PEM (`BEGIN PRIVATE KEY`). Delete it when
+you are done testing, or use `--pfx`. The `.gitignore` keeps these folders out
+of the repository.
 
 RSA and EC PFX files are written by .NET and import normally into the Windows
 certificate store. ML-DSA PFX files are written by BouncyCastle; Windows can't
@@ -175,8 +198,8 @@ import ML-DSA keys yet, but other tools can read them.
 The `.der` files can be inspected with OpenSSL:
 
 ```
-openssl asn1parse -inform DER -in certrep.der
-openssl req -inform DER -in csr.der -noout -text
+openssl asn1parse -inform DER -in messages\05-CertRep-PENDING.der
+openssl req -inform DER -in messages\03-CSR.der -noout -text
 ```
 
 ## Troubleshooting
@@ -189,6 +212,9 @@ openssl req -inform DER -in csr.der -noout -text
 - **`CA/RA returned FAILURE`**: read the `Reason given by server` line; it
   usually names the problem directly (for example a challenge password
   mismatch).
+- **FAILURE while polling, with a Java exception in the reason**: the server's
+  `CertPoll` handling is broken. The request may still be pending on the
+  server; approve it there, or retry with `--poll-method resend`.
 - **`The CA reported success, but its response couldn't be decrypted`**: the
   server encrypted its response in a way the signing key can't open. With an EC
   key, retry with `--rsa-transport`.

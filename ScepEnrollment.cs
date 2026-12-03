@@ -18,12 +18,23 @@ public static class ExitCodes
 /// <summary>
 /// Runs one enrollment or renewal: builds and sends the request, polls while
 /// the CA reports PENDING, and saves the issued certificate and key.
+///
+/// Every run gets its own folder, scep-&lt;date&gt;-&lt;time&gt;-&lt;CN&gt;, holding only
+/// the result (issued.cer and issued.key, or issued.pfx). Everything else - the
+/// server's capabilities, CA certificates, the CSR and every request and
+/// response in the order they were exchanged - goes in its messages subfolder.
 /// </summary>
 public sealed class ScepEnrollment
 {
+    private const string MessagesFolderName = "messages";
+
     private readonly CliOptions _options;
     private readonly ScepHttpClient _client;
     private readonly SecureRandom _random = new();
+
+    private string _outputFolder = "";
+    private string _messagesFolder = "";
+    private int _step;
 
     public ScepEnrollment(CliOptions options, ScepHttpClient client)
     {
@@ -39,23 +50,6 @@ public sealed class ScepEnrollment
         {
             ConsoleOutput.Warn(notice);
         }
-
-        // --- Server capabilities and CA/RA certificate --------------------
-        var capabilities = await TryGetCapabilitiesAsync(url);
-        var contentEncryptionOid = ChooseContentEncryption(capabilities);
-
-        if (capabilities != null)
-        {
-            if (_options.IsRenewal && !capabilities.Contains("Renewal"))
-                ConsoleOutput.Warn("The server doesn't list 'Renewal' in GetCACaps, so it may reject the RenewalReq.");
-            if (!capabilities.Contains("POSTPKIOperation"))
-                ConsoleOutput.Warn("The server doesn't list 'POSTPKIOperation' in GetCACaps; this tool only sends requests by POST.");
-        }
-
-        ConsoleOutput.Info("Fetching CA certificate(s)...");
-        var ca = ScepCaCertificates.FromGetCaCertResponse(await _client.GetCaCert(url));
-        ConsoleOutput.Detail($"Encrypting requests to: {ca.Recipient.SubjectDN}");
-        ConsoleOutput.Debug(_options.Verbose, $"GetCACert returned {ca.All.Count} certificate(s); issuer for polling: {ca.IssuerName}");
 
         // --- Existing certificate (renewal) --------------------------------
         X509Certificate? existingCertificate = null;
@@ -78,6 +72,28 @@ public sealed class ScepEnrollment
             ? _options.DnsNames.Select(name => new GeneralName(GeneralName.DnsName, name)).ToList()
             : existingCertificate != null ? SubjectAltNamesOf(existingCertificate) : new List<GeneralName>();
 
+        CreateOutputFolder(subject);
+        ConsoleOutput.Info($"Output folder: {_outputFolder}");
+
+        // --- Server capabilities and CA/RA certificate --------------------
+        var capabilities = await TryGetCapabilitiesAsync(url);
+        var contentEncryptionOid = ChooseContentEncryption(capabilities);
+
+        if (capabilities != null)
+        {
+            if (_options.IsRenewal && !capabilities.Contains("Renewal"))
+                ConsoleOutput.Warn("The server doesn't list 'Renewal' in GetCACaps, so it may reject the RenewalReq.");
+            if (!capabilities.Contains("POSTPKIOperation"))
+                ConsoleOutput.Warn("The server doesn't list 'POSTPKIOperation' in GetCACaps; this tool only sends requests by POST.");
+        }
+
+        ConsoleOutput.Info("Fetching CA certificate(s)...");
+        var caResponse = await _client.GetCaCert(url);
+        SaveMessage("GetCACert", caResponse);
+        var ca = ScepCaCertificates.FromGetCaCertResponse(caResponse);
+        ConsoleOutput.Detail($"Encrypting requests to: {ca.Recipient.SubjectDN}");
+        ConsoleOutput.Debug(_options.Verbose, $"GetCACert returned {ca.All.Count} certificate(s); issuer for polling: {ca.IssuerName}");
+
         // --- Keys ----------------------------------------------------------
         KeyPairInfo requestKey;
         if (_options.IsRenewal && _options.ReuseKey)
@@ -97,8 +113,7 @@ public sealed class ScepEnrollment
         ConsoleOutput.Info("Generating CSR...");
         var csr = CryptoService.CreateCsr(subject, requestKey, subjectAltNames, _options.Challenge, _random);
         var csrBytes = csr.GetEncoded();
-        File.WriteAllBytes("csr.der", csrBytes);
-        ConsoleOutput.Detail("Saved raw CSR (pre-envelope) to csr.der");
+        SaveMessage("CSR", csrBytes);
 
         var requestedPublicKeyInfo = KeyMaterial.SubjectPublicKeyInfoBytes(requestKey.PublicKey);
 
@@ -106,12 +121,6 @@ public sealed class ScepEnrollment
         var transactionId = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(requestedPublicKeyInfo));
 
         var messageType = _options.IsRenewal ? ScepMessageTypes.RenewalReq : ScepMessageTypes.PkcsReq;
-        // The challenge password is optional for renewal; send it only if given.
-        var request = ScepMessageBuilder.Build(
-            messageType, csrBytes, signer, ca.Recipient, transactionId, _options.Challenge, contentEncryptionOid, _random);
-
-        File.WriteAllBytes("pkcsreq.der", request);
-        ConsoleOutput.Detail("Saved outgoing request to pkcsreq.der");
 
         if (_options.Verbose)
         {
@@ -121,17 +130,75 @@ public sealed class ScepEnrollment
             ConsoleOutput.Debug(true, $"signer: {signer.Certificate.SubjectDN} ({signer.SignatureAlgorithm})");
         }
 
+        // The challenge password is optional for renewal; it's sent only if given.
+        var exchange = new Exchange(
+            url, ca, subject, signer, transactionId, messageType, csrBytes, contentEncryptionOid, requestedPublicKeyInfo);
+
         ConsoleOutput.Info($"Sending {ScepMessageTypes.Name(messageType)} (transaction {transactionId})...");
-        var result = await SendAsync(url, request, signer, requestedPublicKeyInfo);
+        var request = ScepMessageBuilder.Build(
+            messageType, csrBytes, signer, ca.Recipient, transactionId, _options.Challenge, contentEncryptionOid, _random);
+        var result = await SendAsync(exchange, ScepMessageTypes.Name(messageType), request);
 
         // --- Polling -------------------------------------------------------
         if (result.Status == "PENDING")
         {
-            result = await PollAsync(url, result, ca, subject, signer, transactionId, contentEncryptionOid, requestedPublicKeyInfo);
+            result = await PollAsync(exchange, result);
         }
 
         return Report(result, requestKey, transactionId);
     }
+
+    /// <summary>Everything needed to send follow-up messages in the same transaction.</summary>
+    private sealed record Exchange(
+        string Url,
+        ScepCaCertificates Ca,
+        X509Name Subject,
+        ScepSigner Signer,
+        string TransactionId,
+        string MessageType,
+        byte[] CsrBytes,
+        string ContentEncryptionOid,
+        byte[] RequestedPublicKeyInfo);
+
+    // ---- Output folder ------------------------------------------------------
+
+    private void CreateOutputFolder(X509Name subject)
+    {
+        var commonNames = subject.GetValueList(X509Name.CN);
+        var commonName = commonNames.Count > 0 ? commonNames[0]?.ToString() ?? "request" : "request";
+        var invalid = Path.GetInvalidFileNameChars();
+        var safeName = new string(commonName
+            .Select(c => invalid.Contains(c) || char.IsWhiteSpace(c) ? '_' : c)
+            .Take(60)
+            .ToArray());
+
+        var baseName = $"scep-{DateTime.Now:yyyyMMdd-HHmmss}-{safeName}";
+        var folder = Path.GetFullPath(Path.Combine(_options.OutputParent, baseName));
+        for (var n = 2; Directory.Exists(folder); n++)
+        {
+            folder = Path.GetFullPath(Path.Combine(_options.OutputParent, $"{baseName}-{n}"));
+        }
+
+        _outputFolder = folder;
+        _messagesFolder = Path.Combine(folder, MessagesFolderName);
+        Directory.CreateDirectory(_messagesFolder);
+    }
+
+    /// <summary>
+    /// Saves a file in the messages folder, numbered in the order things
+    /// happened (01-GetCACaps.txt, 02-GetCACert.der, 03-CSR.der, ...).
+    /// </summary>
+    private string SaveMessage(string name, byte[] data, string extension = ".der")
+    {
+        _step++;
+        var path = Path.Combine(_messagesFolder, $"{_step:00}-{name}{extension}");
+        File.WriteAllBytes(path, data);
+        return path;
+    }
+
+    private string RelativeToOutput(string path) => Path.GetRelativePath(_outputFolder, path);
+
+    // ---- Signer and inputs --------------------------------------------------
 
     private ScepSigner CreateSigner(
         X509Name subject,
@@ -202,11 +269,15 @@ public sealed class ScepEnrollment
         _ => _options.KeyType.ToString()
     };
 
+    // ---- Server capabilities ------------------------------------------------
+
     private async Task<HashSet<string>?> TryGetCapabilitiesAsync(string url)
     {
         try
         {
             var caps = await _client.GetCaps(url);
+            SaveMessage("GetCACaps", System.Text.Encoding.UTF8.GetBytes(caps), ".txt");
+
             var set = new HashSet<string>(
                 caps.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
                 StringComparer.OrdinalIgnoreCase);
@@ -233,38 +304,53 @@ public sealed class ScepEnrollment
         return CmsEnvelopedGenerator.DesEde3Cbc;
     }
 
-    private async Task<ScepResponseParser.Result> SendAsync(
-        string url, byte[] message, ScepSigner signer, byte[] requestedPublicKeyInfo)
-    {
-        var response = await _client.PostPkiOperation(url, message);
-        File.WriteAllBytes("certrep.der", response);
-        ConsoleOutput.Detail($"Response: {response.Length} bytes, saved to certrep.der");
+    // ---- Sending and polling ------------------------------------------------
 
-        return ScepResponseParser.Parse(response, signer.PrivateKey, requestedPublicKeyInfo);
+    /// <summary>
+    /// Saves the outgoing message, sends it, and saves the response - first as
+    /// NN-CertRep.der, then renamed to NN-CertRep-&lt;status&gt;.der once parsed
+    /// (it keeps the plain name if it can't be parsed).
+    /// </summary>
+    private async Task<ScepResponseParser.Result> SendAsync(Exchange exchange, string requestName, byte[] message)
+    {
+        var requestPath = SaveMessage(requestName, message);
+
+        var response = await _client.PostPkiOperation(exchange.Url, message);
+        var responsePath = SaveMessage("CertRep", response);
+
+        var result = ScepResponseParser.Parse(response, exchange.Signer.PrivateKey, exchange.RequestedPublicKeyInfo);
+
+        var namedPath = Path.Combine(
+            Path.GetDirectoryName(responsePath)!,
+            $"{Path.GetFileNameWithoutExtension(responsePath)}-{result.Status}.der");
+        File.Move(responsePath, namedPath);
+
+        ConsoleOutput.Detail($"Sent {RelativeToOutput(requestPath)}, response {RelativeToOutput(namedPath)} ({response.Length} bytes)");
+        return result;
     }
 
     /// <summary>
-    /// Sends CertPoll messages until the CA stops answering PENDING or the
-    /// timeout passes. RFC 8894 requires the same transaction ID and signing
-    /// certificate as the original request.
+    /// Polls until the CA stops answering PENDING or the timeout passes. By
+    /// default this sends RFC 8894 CertPoll messages; with --poll-method resend
+    /// it re-sends the original request instead. Either way the transaction ID
+    /// and signing certificate stay the same, as RFC 8894 requires.
     /// </summary>
-    private async Task<ScepResponseParser.Result> PollAsync(
-        string url,
-        ScepResponseParser.Result result,
-        ScepCaCertificates ca,
-        X509Name subject,
-        ScepSigner signer,
-        string transactionId,
-        string contentEncryptionOid,
-        byte[] requestedPublicKeyInfo)
+    private async Task<ScepResponseParser.Result> PollAsync(Exchange exchange, ScepResponseParser.Result result)
     {
         if (!_options.Poll)
         {
             return result;
         }
 
-        // CertPoll's messageData is IssuerAndSubject ::= SEQUENCE { issuer Name, subject Name }.
-        var issuerAndSubject = new DerSequence(ca.IssuerName, subject).GetEncoded();
+        var resend = _options.PollMethod == PollMethod.Resend;
+
+        // CertPoll's messageData is IssuerAndSubject ::= SEQUENCE { issuer Name, subject Name };
+        // a resent request carries the original CSR again.
+        var pollMessageType = resend ? exchange.MessageType : ScepMessageTypes.CertPoll;
+        var pollData = resend ? exchange.CsrBytes : new DerSequence(exchange.Ca.IssuerName, exchange.Subject).GetEncoded();
+        var pollChallenge = resend ? _options.Challenge : null;
+        var pollName = resend ? $"{ScepMessageTypes.Name(exchange.MessageType)}-resend" : "CertPoll";
+
         var deadline = DateTime.UtcNow.AddSeconds(_options.PollTimeoutSeconds);
         var attempt = 0;
 
@@ -278,18 +364,21 @@ public sealed class ScepEnrollment
 
             var wait = TimeSpan.FromSeconds(Math.Min(_options.PollIntervalSeconds, Math.Max(1, remaining.TotalSeconds)));
             attempt++;
-            ConsoleOutput.Info($"Request is pending approval. Polling in {wait.TotalSeconds:0}s " +
+            ConsoleOutput.Info($"Request is pending approval. Polling ({pollName}) in {wait.TotalSeconds:0}s " +
                                $"(attempt {attempt}, giving up at {deadline.ToLocalTime():HH:mm:ss})...");
             await Task.Delay(wait);
 
             var poll = ScepMessageBuilder.Build(
-                ScepMessageTypes.CertPoll, issuerAndSubject, signer, ca.Recipient, transactionId, null, contentEncryptionOid, _random);
+                pollMessageType, pollData, exchange.Signer, exchange.Ca.Recipient, exchange.TransactionId,
+                pollChallenge, exchange.ContentEncryptionOid, _random);
 
-            result = await SendAsync(url, poll, signer, requestedPublicKeyInfo);
+            result = await SendAsync(exchange, pollName, poll);
         }
 
         return result;
     }
+
+    // ---- Results ------------------------------------------------------------
 
     private int Report(ScepResponseParser.Result result, KeyPairInfo requestKey, string transactionId)
     {
@@ -342,19 +431,21 @@ public sealed class ScepEnrollment
             ConsoleOutput.Detail($"The response also contained {result.AllCertificates.Count - 1} CA certificate(s).");
         }
 
-        File.WriteAllText("issued.cer", KeyMaterial.CertificateToPem(certificate));
-        ConsoleOutput.Info("Saved issued.cer");
+        File.WriteAllText(Path.Combine(_outputFolder, "issued.cer"), KeyMaterial.CertificateToPem(certificate));
+        ConsoleOutput.Info($"Saved {Path.Combine(_outputFolder, "issued.cer")}");
 
         if (!string.IsNullOrEmpty(_options.PfxPassword))
         {
-            KeyMaterial.SavePfx("issued.pfx", certificate, requestKey.PrivateKey, _options.PfxPassword, _random);
-            ConsoleOutput.Info("Saved issued.pfx (certificate + private key, password-protected)");
+            var pfxPath = Path.Combine(_outputFolder, "issued.pfx");
+            KeyMaterial.SavePfx(pfxPath, certificate, requestKey.PrivateKey, _options.PfxPassword, _random);
+            ConsoleOutput.Info($"Saved {pfxPath} (certificate + private key, password-protected)");
         }
         else
         {
             // Unencrypted - fine for quick local testing, but don't leave it lying around.
-            File.WriteAllText("issued.key", KeyMaterial.PrivateKeyToPem(requestKey.PrivateKey));
-            ConsoleOutput.Warn("Saved issued.key (private key, UNENCRYPTED - handle with care)");
+            var keyPath = Path.Combine(_outputFolder, "issued.key");
+            File.WriteAllText(keyPath, KeyMaterial.PrivateKeyToPem(requestKey.PrivateKey));
+            ConsoleOutput.Warn($"Saved {keyPath} (private key, UNENCRYPTED - handle with care)");
         }
     }
 }

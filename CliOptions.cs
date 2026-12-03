@@ -7,6 +7,15 @@ public enum KeyType
     MlDsa
 }
 
+public enum PollMethod
+{
+    /// <summary>RFC 8894 CertPoll (messageType 20).</summary>
+    CertPoll,
+
+    /// <summary>Re-send the original PKCSReq/RenewalReq with the same transaction ID.</summary>
+    Resend
+}
+
 public sealed class CliException : Exception
 {
     public CliException(string message) : base(message)
@@ -26,6 +35,9 @@ public sealed class CliOptions
     public string? PfxPassword { get; private set; }
     public bool Verbose { get; private set; }
     public bool ShowHelp { get; private set; }
+
+    /// <summary>Parent folder for the per-request output folders.</summary>
+    public string OutputParent { get; private set; } = ".";
 
     // Key options
     public KeyType KeyType { get; private set; } = KeyType.Rsa;
@@ -49,6 +61,7 @@ public sealed class CliOptions
     public bool Poll { get; private set; } = true;
     public int PollIntervalSeconds { get; private set; } = 30;
     public int PollTimeoutSeconds { get; private set; } = 600;
+    public PollMethod PollMethod { get; private set; } = PollMethod.CertPoll;
 
     /// <summary>Notes about choices made on the user's behalf, printed before the run.</summary>
     public List<string> Notices { get; } = new();
@@ -94,6 +107,7 @@ public sealed class CliOptions
                 case "--insecure": options.Insecure = true; break;
                 case "--pfx": options.PfxPassword = Value(); break;
                 case "--verbose": options.Verbose = true; break;
+                case "--out": options.OutputParent = Value(); break;
 
                 case "--key-type":
                     options.KeyType = ParseKeyType(Value());
@@ -130,6 +144,7 @@ public sealed class CliOptions
                 case "--no-poll": options.Poll = false; break;
                 case "--poll-interval": options.PollIntervalSeconds = IntValue(); break;
                 case "--poll-timeout": options.PollTimeoutSeconds = IntValue(); break;
+                case "--poll-method": options.PollMethod = ParsePollMethod(Value()); break;
 
                 case "--help":
                 case "-h":
@@ -242,6 +257,13 @@ public sealed class CliOptions
         _ => throw new CliException($"Unknown key type '{value}'. Use rsa, ec or ml-dsa.")
     };
 
+    private static PollMethod ParsePollMethod(string value) => value.ToLowerInvariant() switch
+    {
+        "certpoll" => PollMethod.CertPoll,
+        "resend" => PollMethod.Resend,
+        _ => throw new CliException($"Unknown poll method '{value}'. Use certpoll or resend.")
+    };
+
     private static string ParseCurve(string value) => value.ToLowerInvariant().Replace("-", "") switch
     {
         "p256" or "secp256r1" or "prime256v1" => "P-256",
@@ -269,6 +291,8 @@ public sealed class CliOptions
               --pfx <password>         Save the result as a password-protected issued.pfx
                                        instead of issued.cer + an unencrypted issued.key
               --insecure               Skip TLS certificate validation (diagnostics only)
+              --out <folder>           Where to create the per-request output folder
+                                       (default: current folder)
               --verbose                Extra debug output, including the challenge bytes
               --help                   Show this help
 
@@ -291,7 +315,13 @@ public sealed class CliOptions
             Polling (when the CA answers PENDING):
               --poll-interval <secs>   Time between CertPoll requests (default 30)
               --poll-timeout <secs>    Give up after this long (default 600)
+              --poll-method <method>   certpoll (default): send RFC 8894 CertPoll messages
+                                       resend: re-send the original request with the same
+                                       transaction ID (for servers whose CertPoll is broken)
               --no-poll                Don't poll; report PENDING and exit
+
+            Output: each run creates scep-<date>-<time>-<CN>\ holding issued.cer and issued.key
+            (or issued.pfx), with every request, response and the CSR in a messages\ subfolder.
 
             Exit codes: 0 issued, 1 error, 2 rejected by the CA, 3 still pending.
             """);

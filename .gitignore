@@ -5,6 +5,7 @@ obj/
 
 # Output written by the tool at runtime - may contain private keys or
 # request/response data, never commit these
+scep-*/
 *.der
 *.cer
 *.key
