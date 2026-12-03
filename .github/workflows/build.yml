@@ -23,10 +23,8 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      # The repository uses SHA-256 commit IDs.
+      # checkout v6 detects this repository's SHA-256 object format by itself.
       - uses: actions/checkout@v6
-        with:
-          object-format: sha256
 
       - uses: actions/setup-dotnet@v5
         with:
@@ -51,7 +49,7 @@ jobs:
           -p:IncludeNativeLibrariesForSelfExtract=true
           --output publish
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: ScepTester-${{ matrix.rid }}
           path: publish/
