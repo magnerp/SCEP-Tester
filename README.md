@@ -1,6 +1,6 @@
 # SCEP Tester
 
-[![Build and test](https://github.com/magnerp/Windows-SCEP-Tester/actions/workflows/build.yml/badge.svg)](https://github.com/magnerp/Windows-SCEP-Tester/actions/workflows/build.yml)
+[![Build and test](https://github.com/magnerp/SCEP-Tester/actions/workflows/build.yml/badge.svg)](https://github.com/magnerp/SCEP-Tester/actions/workflows/build.yml)
 
 A command-line client for testing certificate enrollment against a SCEP server
 (RFC 8894). It can request a new certificate, renew an existing one, and poll
@@ -46,7 +46,7 @@ See [Notes and limitations](#notes-and-limitations).
 Every push builds single-file binaries for Windows (`win-x64`) and Linux
 (`linux-x64`). Download them from the **Artifacts** section of the latest
 successful run on the
-[Actions page](https://github.com/magnerp/Windows-SCEP-Tester/actions/workflows/build.yml).
+[Actions page](https://github.com/magnerp/SCEP-Tester/actions/workflows/build.yml).
 
 Or build it yourself; you need the .NET 10 SDK.
 
