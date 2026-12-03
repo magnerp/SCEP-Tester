@@ -44,6 +44,47 @@ dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=
 The output is `bin\Release\net8.0\win-x64\publish\ScepTester.exe`. If you get a
 small exe with many DLLs next to it, delete `bin` and `obj` and publish again.
 
+### Linux
+
+The tool also runs on Linux. Build it on any machine with the .NET 8 SDK
+(including Windows) by changing the target:
+
+```
+dotnet publish -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
+```
+
+| Target | For |
+|---|---|
+| `linux-x64` | Most x64 distributions (glibc based: Ubuntu, Debian, RHEL, Fedora, ...) |
+| `linux-arm64` | ARM64 machines |
+| `linux-musl-x64` | Alpine Linux |
+
+Copy `bin/Release/net8.0/linux-x64/publish/ScepTester` to the Linux machine
+and run it:
+
+```
+chmod +x ScepTester
+./ScepTester --url "https://scep.example.com/scep" --enroll --subject "CN=test" --challenge "secret"
+```
+
+Alternatively, install the .NET 8 SDK on the Linux machine and use
+`dotnet run -- ...` from the repository folder.
+
+Differences from Windows:
+
+- **Trusting an internal CA:** add its root certificate to the Linux trust
+  store instead of the Windows one, so `--insecure` isn't needed. On
+  Debian/Ubuntu, copy it (PEM, with a `.crt` extension) to
+  `/usr/local/share/ca-certificates/` and run `sudo update-ca-certificates`.
+  On RHEL/Fedora, copy it to `/etc/pki/ca-trust/source/anchors/` and run
+  `sudo update-ca-trust`.
+- **Paths** use `/`, e.g. `scep-20261203-142200-test.local/messages/03-CSR.der`.
+- **No ICU needed:** the project builds with invariant globalization, so it
+  doesn't need the `libicu` library that minimal distributions and containers
+  often lack.
+- **PFX files** from `--pfx` are written through OpenSSL on Linux and work the
+  same way.
+
 ## Usage
 
 ```

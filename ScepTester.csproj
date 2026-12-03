@@ -6,6 +6,11 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
 
+    <!-- Don't depend on the ICU library, which minimal Linux systems and
+         containers often lack. The tool doesn't need culture-specific text
+         handling: all formatting uses explicit formats. -->
+    <InvariantGlobalization>true</InvariantGlobalization>
+
     <!-- This repo uses SHA-256 commit IDs, which SourceLink rejects
          ("not a valid commit hash"). Don't read Git info during the build. -->
     <EnableSourceLink>false</EnableSourceLink>

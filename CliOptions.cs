@@ -320,8 +320,9 @@ public sealed class CliOptions
                                        transaction ID (for servers whose CertPoll is broken)
               --no-poll                Don't poll; report PENDING and exit
 
-            Output: each run creates scep-<date>-<time>-<CN>\ holding issued.cer and issued.key
-            (or issued.pfx), with every request, response and the CSR in a messages\ subfolder.
+            Output: each run creates a scep-<date>-<time>-<CN> folder holding issued.cer and
+            issued.key (or issued.pfx), with every request, response and the CSR in its
+            messages subfolder.
 
             Exit codes: 0 issued, 1 error, 2 rejected by the CA, 3 still pending.
             """);
