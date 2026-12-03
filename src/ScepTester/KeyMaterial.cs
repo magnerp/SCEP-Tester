@@ -115,7 +115,10 @@ public static class KeyMaterial
 
         if (algorithmOid == X9ObjectIdentifiers.IdECPublicKey.Id)
         {
-            var curveOid = (spki.Algorithm.Parameters as DerObjectIdentifier)?.Id;
+            // The parameters are an X9.62 CHOICE; for a named curve it holds the
+            // curve OID. A freshly built certificate keeps the CHOICE wrapper, one
+            // parsed from bytes doesn't, so unwrap before looking for the OID.
+            var curveOid = (spki.Algorithm.Parameters?.ToAsn1Object() as DerObjectIdentifier)?.Id;
 
             if (curveOid == SecObjectIdentifiers.SecP384r1.Id)
                 return ("SHA384WITHECDSA", "EC P-384");

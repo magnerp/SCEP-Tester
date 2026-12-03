@@ -51,9 +51,24 @@ public class CsrAndKeyTests
         switch (expected)
         {
             case Org.BouncyCastle.Crypto.Parameters.RsaPrivateCrtKeyParameters rsa:
-                var actualRsa = Assert.IsAssignableFrom<Org.BouncyCastle.Crypto.Parameters.RsaKeyParameters>(actual);
+                // Same modulus and public exponent, and the loaded key's signatures
+                // verify with the original public key. The private exponent itself
+                // isn't compared: Windows recalculates it on import (an equivalent
+                // value for the same key).
+                var actualRsa = Assert.IsType<Org.BouncyCastle.Crypto.Parameters.RsaPrivateCrtKeyParameters>(actual);
                 Assert.Equal(rsa.Modulus, actualRsa.Modulus);
-                Assert.Equal(rsa.Exponent, actualRsa.Exponent);
+                Assert.Equal(rsa.PublicExponent, actualRsa.PublicExponent);
+
+                var data = new byte[] { 1, 2, 3 };
+                var signer = Org.BouncyCastle.Security.SignerUtilities.GetSigner("SHA256WITHRSA");
+                signer.Init(true, actualRsa);
+                signer.BlockUpdate(data, 0, data.Length);
+                var signature = signer.GenerateSignature();
+
+                var verifier = Org.BouncyCastle.Security.SignerUtilities.GetSigner("SHA256WITHRSA");
+                verifier.Init(false, new Org.BouncyCastle.Crypto.Parameters.RsaKeyParameters(false, rsa.Modulus, rsa.PublicExponent));
+                verifier.BlockUpdate(data, 0, data.Length);
+                Assert.True(verifier.VerifySignature(signature));
                 break;
 
             case Org.BouncyCastle.Crypto.Parameters.ECPrivateKeyParameters ec:
