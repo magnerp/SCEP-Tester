@@ -130,11 +130,26 @@ certificate until the CA issues or rejects the certificate.
 | `--no-poll` | Don't poll; report `PENDING` and exit. |
 
 `resend` is a workaround for servers whose `CertPoll` handling is broken.
-AppViewX, for example, has been seen answering `CertPoll` with a
-`ClassCastException` (`CertPollRequest cannot be cast to
-CertCreationRequest`). RFC 8894 only describes polling with `CertPoll`, so
-whether a server treats a re-sent request as a status check depends on the
-server.
+RFC 8894 only describes polling with `CertPoll`, so whether a server treats a
+re-sent request as a status check depends on the server.
+
+#### AppViewX: polling isn't supported
+
+Neither polling method works with AppViewX at the moment:
+
+- `certpoll`: AppViewX answers `CertPoll` with a FAILURE whose reason is a Java
+  `ClassCastException` (`CertPollRequest cannot be cast to
+  CertCreationRequest`). The request itself stays pending on the server.
+- `resend`: AppViewX treats every re-sent request as a new one, so each poll
+  creates another pending request (duplicates you then have to clean up).
+
+AppViewX holds the first request open for about a minute before answering
+`PENDING`. If the request is approved within that window, the certificate
+comes back directly. So with AppViewX, use `--no-poll`, approve the request in
+AppViewX while the tool is waiting, and if it still ends up `PENDING`,
+download the certificate from the AppViewX console. The tool doesn't save the
+private key of a request that stays pending, so a certificate downloaded later
+can't be paired with a key from this tool.
 
 Polling only happens while the tool is running. The keys exist only in memory,
 so you can't resume polling from a later run. If approval may take a long
@@ -214,7 +229,9 @@ openssl req -inform DER -in messages\03-CSR.der -noout -text
   mismatch).
 - **FAILURE while polling, with a Java exception in the reason**: the server's
   `CertPoll` handling is broken. The request may still be pending on the
-  server; approve it there, or retry with `--poll-method resend`.
+  server; approve it there. On AppViewX, see
+  [AppViewX: polling isn't supported](#appviewx-polling-isnt-supported) - don't
+  use `--poll-method resend` there.
 - **`The CA reported success, but its response couldn't be decrypted`**: the
   server encrypted its response in a way the signing key can't open. With an EC
   key, retry with `--rsa-transport`.
