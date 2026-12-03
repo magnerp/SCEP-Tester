@@ -1,0 +1,11 @@
+bin/
+obj/
+.vs/
+*.user
+
+# Output written by the tool at runtime - may contain private keys or
+# request/response data, never commit these
+*.der
+*.cer
+*.key
+*.pfx
