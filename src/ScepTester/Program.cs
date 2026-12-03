@@ -22,6 +22,12 @@ internal static class Program
             return ExitCodes.Success;
         }
 
+        if (options.ShowVersion)
+        {
+            Console.WriteLine($"SCEP Tester {CliOptions.Version}");
+            return ExitCodes.Success;
+        }
+
         var client = new ScepHttpClient(options.Insecure, TimeSpan.FromSeconds(options.HttpTimeoutSeconds));
 
         try

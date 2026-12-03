@@ -43,10 +43,19 @@ See [Notes and limitations](#notes-and-limitations).
 
 ## Getting it
 
-Every push builds single-file binaries for Windows (`win-x64`) and Linux
-(`linux-x64`). Download them from the **Artifacts** section of the latest
-successful run on the
-[Actions page](https://github.com/magnerp/SCEP-Tester/actions/workflows/build.yml).
+Download the latest release from the
+[Releases page](https://github.com/magnerp/SCEP-Tester/releases/latest):
+
+| File | Contents |
+|---|---|
+| `ScepTester-win-x64.zip` | `ScepTester.exe` for 64-bit Windows |
+| `ScepTester-linux-x64.tar.gz` | `ScepTester` for 64-bit Linux |
+| `SHA256SUMS.txt` | Checksums to verify the downloads |
+
+Both are single self-contained files: no .NET installation needed. On
+Windows, check a download with `Get-FileHash ScepTester-win-x64.zip`; on
+Linux, run `sha256sum -c SHA256SUMS.txt --ignore-missing`. `ScepTester --version`
+shows which release you have.
 
 Or build it yourself; you need the .NET 10 SDK.
 
@@ -128,6 +137,7 @@ ScepTester --help                                     List all options
 | `--http-timeout <secs>` | How long to wait for each server response. Default 100. |
 | `--out <folder>` | Where to create the per-request output folder. Default: the current folder. |
 | `--verbose` | Extra debug output, including the challenge password's bytes and full error details. |
+| `--version` | Show the version. |
 
 ### Passwords and other secrets
 
@@ -343,6 +353,8 @@ dotnet build ScepTester.slnx
 dotnet test ScepTester.slnx
 ```
 
+Local builds report version `0.0.0-dev`.
+
 The unit tests run without a server: a small in-memory CA and RA open the
 tool's requests and answer them, covering every key type, the CSR encoding,
 PEM and PFX round trips, CA certificate selection, and SUCCESS, FAILURE,
@@ -352,6 +364,21 @@ publishes the binaries on Windows and Linux for every push.
 
 Don't add saved responses from real servers as test data: they contain your
 organization's certificates and hostnames.
+
+### Releasing
+
+Push a version tag:
+
+```
+git tag v1.1.0
+git push origin v1.1.0
+```
+
+The [release workflow](.github/workflows/release.yml) then builds and tests on
+Windows and Linux, stamps the version into the binaries, and publishes a
+GitHub Release with both packages, `SHA256SUMS.txt` and release notes
+generated from the commits since the previous tag. If the build or any test
+fails, no release is created.
 
 ## Notes and limitations
 

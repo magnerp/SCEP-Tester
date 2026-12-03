@@ -40,6 +40,17 @@ public sealed class CliOptions
     public int HttpTimeoutSeconds { get; private set; } = 100;
     public bool Verbose { get; private set; }
     public bool ShowHelp { get; private set; }
+    public bool ShowVersion { get; private set; }
+
+    /// <summary>
+    /// The tool's version: set from the release tag when CI builds a release,
+    /// "0.0.0-dev" for local builds.
+    /// </summary>
+    public static string Version { get; } =
+        typeof(CliOptions).Assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+            .FirstOrDefault()?.InformationalVersion ?? "unknown";
 
     /// <summary>Parent folder for the per-request output folders.</summary>
     public string OutputParent { get; private set; } = ".";
@@ -173,12 +184,16 @@ public sealed class CliOptions
                     options.ShowHelp = true;
                     break;
 
+                case "--version":
+                    options.ShowVersion = true;
+                    break;
+
                 default:
                     throw new CliException($"Unknown option '{arg}'.");
             }
         }
 
-        if (options.ShowHelp)
+        if (options.ShowHelp || options.ShowVersion)
         {
             return options;
         }
@@ -356,6 +371,7 @@ public sealed class CliOptions
 
     public static void PrintHelp()
     {
+        Console.WriteLine($"SCEP Tester {Version}");
         Console.WriteLine("""
             SCEP enrollment tester (RFC 8894)
 
@@ -381,6 +397,7 @@ public sealed class CliOptions
                                        (default: current folder)
               --verbose                Extra debug output, including the challenge bytes
               --help                   Show this help
+              --version                Show the version
 
             Keys (default: RSA 2048):
               --key-type <type>        rsa, ec or ml-dsa

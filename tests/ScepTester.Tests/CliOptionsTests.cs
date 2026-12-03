@@ -35,6 +35,13 @@ public class CliOptionsTests
     }
 
     [Fact]
+    public void VersionNeedsNoOtherOptions()
+    {
+        Assert.True(Parse("--version").ShowVersion);
+        Assert.False(string.IsNullOrEmpty(CliOptions.Version));
+    }
+
+    [Fact]
     public void CapsOnlyNeedsJustTheUrl()
     {
         Assert.False(Parse("--url", "https://scep.test/scep").Enroll);
