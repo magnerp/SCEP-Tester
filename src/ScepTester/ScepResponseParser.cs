@@ -6,13 +6,53 @@ using Org.BouncyCastle.X509;
 
 namespace ScepTester;
 
+/// <summary>Outcome of parsing a CertRep.</summary>
+public enum ScepStatus
+{
+    /// <summary>The certificate was issued and matches the requested key.</summary>
+    Success,
+
+    /// <summary>The CA/RA rejected the request (pkiStatus 2).</summary>
+    Failure,
+
+    /// <summary>The request is waiting for approval (pkiStatus 3).</summary>
+    Pending,
+
+    /// <summary>The response reported success but carried no content.</summary>
+    Empty,
+
+    /// <summary>The response reported success but couldn't be decrypted.</summary>
+    DecryptFailed,
+
+    /// <summary>The response contained certificates, but none for the requested key.</summary>
+    NoMatchingCertificate
+}
+
+public static class ScepStatusExtensions
+{
+    /// <summary>Upper-case label used in console output and file names.</summary>
+    public static string Label(this ScepStatus status) => status switch
+    {
+        ScepStatus.Success => "SUCCESS",
+        ScepStatus.Failure => "FAILURE",
+        ScepStatus.Pending => "PENDING",
+        ScepStatus.Empty => "EMPTY",
+        ScepStatus.DecryptFailed => "DECRYPT_FAILED",
+        ScepStatus.NoMatchingCertificate => "NO_MATCH",
+        _ => status.ToString().ToUpperInvariant()
+    };
+}
+
 public static class ScepResponseParser
 {
     public sealed class Result
     {
-        /// <summary>SUCCESS, FAILURE, PENDING, EMPTY or DECRYPT_FAILED.</summary>
-        public string Status { get; set; } = "";
+        public ScepStatus Status { get; set; }
+
+        /// <summary>The issued certificate; only set when Status is Success.</summary>
         public X509Certificate? Certificate { get; set; }
+
+        /// <summary>Every certificate in the decrypted response (issued certificate and any CA chain).</summary>
         public List<X509Certificate> AllCertificates { get; } = new();
 
         // Raw SCEP status (0=SUCCESS, 2=FAILURE, 3=PENDING), the failInfo reason
@@ -22,7 +62,7 @@ public static class ScepResponseParser
         public string? FailInfo { get; set; }
         public string? FailInfoText { get; set; }
 
-        /// <summary>Why the response couldn't be decrypted, when Status is DECRYPT_FAILED.</summary>
+        /// <summary>Why the response couldn't be decrypted, when Status is DecryptFailed.</summary>
         public string? DecryptError { get; set; }
     }
 
@@ -46,11 +86,14 @@ public static class ScepResponseParser
     ///     -> signed attributes: pkiStatus, failInfo, ...
     ///     -> content: EnvelopedData, encrypted to the certificate that signed our request
     ///          -> decrypted: degenerate SignedData holding the issued cert (+ chain)
+    ///
+    /// The RA/CA's signature on the response is not verified (see the README's
+    /// notes and limitations).
     /// </summary>
     /// <param name="decryptionKey">Private key of the certificate that signed the request.</param>
     /// <param name="requestedPublicKeyInfo">
-    /// DER SubjectPublicKeyInfo of the key in the CSR, used to pick the issued
-    /// certificate out of any CA certificates sent alongside it.
+    /// DER SubjectPublicKeyInfo of the key in the CSR. Only a certificate for
+    /// this key counts as the issued certificate.
     /// </param>
     public static Result Parse(byte[] certRep, AsymmetricKeyParameter decryptionKey, byte[] requestedPublicKeyInfo)
     {
@@ -68,13 +111,13 @@ public static class ScepResponseParser
 
         if (result.PkiStatus is "2" or "3")
         {
-            result.Status = result.PkiStatus == "3" ? "PENDING" : "FAILURE";
+            result.Status = result.PkiStatus == "3" ? ScepStatus.Pending : ScepStatus.Failure;
             return result;
         }
 
         if (outer.SignedContent == null)
         {
-            result.Status = "EMPTY";
+            result.Status = ScepStatus.Empty;
             return result;
         }
 
@@ -105,7 +148,7 @@ public static class ScepResponseParser
 
         if (decrypted == null)
         {
-            result.Status = "DECRYPT_FAILED";
+            result.Status = ScepStatus.DecryptFailed;
             result.DecryptError = errors.Count > 0 ? string.Join("; ", errors) : "the response has no recipients";
             return result;
         }
@@ -116,21 +159,16 @@ public static class ScepResponseParser
             result.AllCertificates.Add(certificate);
         }
 
-        foreach (var certificate in result.AllCertificates)
-        {
-            var publicKeyInfo = certificate.CertificateStructure.SubjectPublicKeyInfo.GetDerEncoded();
-            if (Arrays.AreEqual(publicKeyInfo, requestedPublicKeyInfo))
-            {
-                result.Certificate = certificate;
-                break;
-            }
-        }
+        // Only a certificate for the requested key is the issued certificate.
+        // Anything else (e.g. only CA certificates) is an error rather than a
+        // guess, so a certificate is never saved next to a key it doesn't match.
+        result.Certificate = result.AllCertificates.FirstOrDefault(certificate =>
+            Arrays.AreEqual(certificate.CertificateStructure.SubjectPublicKeyInfo.GetDerEncoded(), requestedPublicKeyInfo));
 
-        // Fallback: the first non-CA certificate, which is safer than the first
-        // certificate in the list.
-        result.Certificate ??= result.AllCertificates.FirstOrDefault(c => c.GetBasicConstraints() == -1);
+        result.Status = result.Certificate != null
+            ? ScepStatus.Success
+            : result.AllCertificates.Count > 0 ? ScepStatus.NoMatchingCertificate : ScepStatus.Empty;
 
-        result.Status = result.Certificate != null ? "SUCCESS" : "EMPTY";
         return result;
     }
 }

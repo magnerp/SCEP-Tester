@@ -29,9 +29,9 @@ public static class ScepAttributes
             ScepOids.ScepSenderNonce,
             new DerSet(new DerOctetString(senderNonce))));
 
-        // The challenge password belongs in the CSR (see CryptoService). It is
-        // also sent here, unencrypted but signed, because some servers read
-        // this copy instead.
+        // The challenge password belongs in the CSR (see CsrBuilder), where the
+        // envelope encryption protects it. This extra copy is unencrypted, so
+        // callers only pass it with --outer-challenge, for servers that read it here.
         if (!string.IsNullOrEmpty(challengePassword))
         {
             v.Add(new Org.BouncyCastle.Asn1.Cms.Attribute(

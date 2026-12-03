@@ -31,8 +31,13 @@ public sealed class CliOptions
     public string? Subject { get; private set; }
     public List<string> DnsNames { get; } = new();
     public string? Challenge { get; private set; }
+
+    /// <summary>Also send the challenge password as an unencrypted signed attribute.</summary>
+    public bool OuterChallenge { get; private set; }
+
     public bool Insecure { get; private set; }
     public string? PfxPassword { get; private set; }
+    public int HttpTimeoutSeconds { get; private set; } = 100;
     public bool Verbose { get; private set; }
     public bool ShowHelp { get; private set; }
 
@@ -66,9 +71,22 @@ public sealed class CliOptions
     /// <summary>Notes about choices made on the user's behalf, printed before the run.</summary>
     public List<string> Notices { get; } = new();
 
-    public static CliOptions Parse(string[] args)
+    public static CliOptions Parse(string[] args) =>
+        Parse(args, Environment.GetEnvironmentVariable, SecretPrompt.Read);
+
+    /// <param name="getEnvironmentVariable">Looks up env:NAME secret values.</param>
+    /// <param name="promptForSecret">Asks for "prompt" secret values; gets the prompt label.</param>
+    internal static CliOptions Parse(
+        string[] args,
+        Func<string, string?> getEnvironmentVariable,
+        Func<string, string> promptForSecret)
     {
         var options = new CliOptions();
+
+        // Secret values are kept as given (a literal, env:NAME or prompt) and
+        // only resolved once every other option is valid, so a typo elsewhere
+        // doesn't leave someone typing a password first.
+        string? rawChallenge = null, rawPfxPassword = null, rawRenewPassword = null;
         bool keySizeGiven = false, curveGiven = false, mlDsaLevelGiven = false, keyTypeGiven = false;
         bool renewKeyGiven = false, renewPasswordGiven = false, rsaTransportGiven = false;
 
@@ -103,9 +121,11 @@ public sealed class CliOptions
                 case "--enroll": options.Enroll = true; break;
                 case "--subject": options.Subject = Value(); break;
                 case "--dns": options.DnsNames.Add(Value()); break;
-                case "--challenge": options.Challenge = Value(); break;
+                case "--challenge": rawChallenge = Value(); break;
+                case "--outer-challenge": options.OuterChallenge = true; break;
                 case "--insecure": options.Insecure = true; break;
-                case "--pfx": options.PfxPassword = Value(); break;
+                case "--pfx": rawPfxPassword = Value(); break;
+                case "--http-timeout": options.HttpTimeoutSeconds = IntValue(); break;
                 case "--verbose": options.Verbose = true; break;
                 case "--out": options.OutputParent = Value(); break;
 
@@ -136,7 +156,7 @@ public sealed class CliOptions
                     renewKeyGiven = true;
                     break;
                 case "--renew-password":
-                    options.RenewPassword = Value();
+                    rawRenewPassword = Value();
                     renewPasswordGiven = true;
                     break;
                 case "--reuse-key": options.ReuseKey = true; break;
@@ -235,6 +255,11 @@ public sealed class CliOptions
             throw new CliException("Missing --subject (e.g. --subject \"CN=myhost.example.com\").");
         }
 
+        if (options.OuterChallenge && rawChallenge == null)
+            throw new CliException("--outer-challenge needs --challenge.");
+        if (options.HttpTimeoutSeconds < 1)
+            throw new CliException("--http-timeout must be at least 1 second.");
+
         if (options.PollIntervalSeconds < 1)
             throw new CliException("--poll-interval must be at least 1 second.");
         if (options.PollTimeoutSeconds < 0)
@@ -246,7 +271,64 @@ public sealed class CliOptions
                                 "If the server can't do that, retry with --rsa-transport.");
         }
 
+        // Everything else is valid: now read the secrets.
+        if (rawChallenge != null)
+        {
+            options.Challenge = ResolveSecret("--challenge", "Challenge password", rawChallenge, getEnvironmentVariable, promptForSecret);
+            if (options.Challenge.Length == 0)
+                throw new CliException("--challenge is empty.");
+        }
+
+        if (rawPfxPassword != null)
+        {
+            options.PfxPassword = ResolveSecret("--pfx", "Password for the new PFX", rawPfxPassword, getEnvironmentVariable, promptForSecret);
+            if (options.PfxPassword.Length == 0)
+                throw new CliException("--pfx needs a non-empty password.");
+        }
+
+        if (rawRenewPassword != null)
+        {
+            options.RenewPassword = ResolveSecret("--renew-password", "Password of the PFX to renew", rawRenewPassword, getEnvironmentVariable, promptForSecret);
+        }
+
         return options;
+    }
+
+    /// <summary>
+    /// Turns a secret option's value into the secret:
+    ///   env:NAME       the value of environment variable NAME
+    ///   prompt         asks for it (hidden input)
+    ///   literal:TEXT   TEXT as given (for a value that starts with "env:" or is "prompt")
+    ///   anything else  the value as given
+    /// </summary>
+    internal static string ResolveSecret(
+        string option,
+        string label,
+        string raw,
+        Func<string, string?> getEnvironmentVariable,
+        Func<string, string> promptForSecret)
+    {
+        if (raw.StartsWith("env:", StringComparison.Ordinal))
+        {
+            var name = raw["env:".Length..];
+            if (name.Length == 0)
+                throw new CliException($"{option} env: needs a variable name, e.g. {option} env:SCEP_SECRET.");
+
+            return getEnvironmentVariable(name)
+                ?? throw new CliException($"{option}: environment variable {name} isn't set.");
+        }
+
+        if (raw == "prompt")
+        {
+            return promptForSecret(label);
+        }
+
+        if (raw.StartsWith("literal:", StringComparison.Ordinal))
+        {
+            return raw["literal:".Length..];
+        }
+
+        return raw;
     }
 
     private static KeyType ParseKeyType(string value) => value.ToLowerInvariant() switch
@@ -287,10 +369,14 @@ public sealed class CliOptions
               --enroll                 Request a new certificate
               --subject <dn>           Subject, e.g. "CN=host.example.com,O=Example,C=US"
               --dns <name>             DNS subject alternative name (repeatable)
-              --challenge <password>   Challenge password
-              --pfx <password>         Save the result as a password-protected issued.pfx
+              --challenge <secret>     Challenge password
+              --outer-challenge        Also send the challenge password unencrypted in the
+                                       request's signed attributes (some servers need it;
+                                       anyone who can see the request can read it)
+              --pfx <secret>           Save the result as a password-protected issued.pfx
                                        instead of issued.cer + an unencrypted issued.key
               --insecure               Skip TLS certificate validation (diagnostics only)
+              --http-timeout <secs>    How long to wait for each server response (default 100)
               --out <folder>           Where to create the per-request output folder
                                        (default: current folder)
               --verbose                Extra debug output, including the challenge bytes
@@ -308,7 +394,7 @@ public sealed class CliOptions
             Renewal (sends a RenewalReq signed by the existing certificate):
               --renew <file>           Certificate to renew: PEM/DER, or a .pfx/.p12
               --renew-key <file>       Its unencrypted PEM private key (not needed for a PFX)
-              --renew-password <pw>    PFX password
+              --renew-password <pw>    PFX password (a secret, see below)
               --reuse-key              Keep the existing key instead of generating a new one
               Subject and DNS names default to the existing certificate's.
 
@@ -319,6 +405,11 @@ public sealed class CliOptions
                                        resend: re-send the original request with the same
                                        transaction ID (for servers whose CertPoll is broken)
               --no-poll                Don't poll; report PENDING and exit
+
+            Secrets (--challenge, --pfx, --renew-password) can be given as:
+              env:NAME                 read from environment variable NAME (recommended)
+              prompt                   ask for it, without echoing it
+              <value>                  as given (visible in shell history and process lists)
 
             Output: each run creates a scep-<date>-<time>-<CN> folder holding issued.cer and
             issued.key (or issued.pfx), with every request, response and the CSR in its

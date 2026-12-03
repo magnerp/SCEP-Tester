@@ -16,9 +16,6 @@ public static class ScepOids
     public static readonly DerObjectIdentifier ScepSenderNonce =
         new("2.16.840.1.113733.1.9.5");
 
-    public static readonly DerObjectIdentifier ScepRecipientNonce =
-        new("2.16.840.1.113733.1.9.6");
-
     // pkiStatus: SUCCESS(0) / FAILURE(2) / PENDING(3)
     public static readonly DerObjectIdentifier ScepPkiStatus =
         new("2.16.840.1.113733.1.9.3");

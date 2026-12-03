@@ -9,7 +9,8 @@ using Org.BouncyCastle.X509;
 
 namespace ScepTester;
 
-public static class CryptoService
+/// <summary>Builds CSRs and the self-signed certificates that sign SCEP requests.</summary>
+public static class CsrBuilder
 {
     /// <summary>
     /// Builds a PKCS#10 CSR for <paramref name="key"/>, signed with that key.

@@ -1,0 +1,58 @@
+name: Build and test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+          - os: ubuntu-latest
+            rid: linux-x64
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      # The repository uses SHA-256 commit IDs.
+      - uses: actions/checkout@v6
+        with:
+          object-format: sha256
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore
+        run: dotnet restore ScepTester.slnx
+
+      - name: Build
+        run: dotnet build ScepTester.slnx --configuration Release --no-restore
+
+      - name: Test
+        run: dotnet test ScepTester.slnx --configuration Release --no-build --logger "console;verbosity=normal"
+
+      - name: Publish single-file ${{ matrix.rid }} binary
+        run: >
+          dotnet publish src/ScepTester/ScepTester.csproj
+          --configuration Release
+          --runtime ${{ matrix.rid }}
+          --self-contained true
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
+          --output publish
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ScepTester-${{ matrix.rid }}
+          path: publish/
+          if-no-files-found: error

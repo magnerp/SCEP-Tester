@@ -111,7 +111,7 @@ public sealed class ScepEnrollment
 
         // --- Request -------------------------------------------------------
         ConsoleOutput.Info("Generating CSR...");
-        var csr = CryptoService.CreateCsr(subject, requestKey, subjectAltNames, _options.Challenge, _random);
+        var csr = CsrBuilder.CreateCsr(subject, requestKey, subjectAltNames, _options.Challenge, _random);
         var csrBytes = csr.GetEncoded();
         SaveMessage("CSR", csrBytes);
 
@@ -130,17 +130,19 @@ public sealed class ScepEnrollment
             ConsoleOutput.Debug(true, $"signer: {signer.Certificate.SubjectDN} ({signer.SignatureAlgorithm})");
         }
 
-        // The challenge password is optional for renewal; it's sent only if given.
+        // The challenge password is optional for renewal. It always goes in the
+        // CSR; the unencrypted outer copy is only sent with --outer-challenge.
+        var outerChallenge = _options.OuterChallenge ? _options.Challenge : null;
         var exchange = new Exchange(
             url, ca, subject, signer, transactionId, messageType, csrBytes, contentEncryptionOid, requestedPublicKeyInfo);
 
         ConsoleOutput.Info($"Sending {ScepMessageTypes.Name(messageType)} (transaction {transactionId})...");
         var request = ScepMessageBuilder.Build(
-            messageType, csrBytes, signer, ca.Recipient, transactionId, _options.Challenge, contentEncryptionOid, _random);
+            messageType, csrBytes, signer, ca.Recipient, transactionId, outerChallenge, contentEncryptionOid, _random);
         var result = await SendAsync(exchange, ScepMessageTypes.Name(messageType), request);
 
         // --- Polling -------------------------------------------------------
-        if (result.Status == "PENDING")
+        if (result.Status == ScepStatus.Pending)
         {
             result = await PollAsync(exchange, result);
         }
@@ -165,14 +167,9 @@ public sealed class ScepEnrollment
     private void CreateOutputFolder(X509Name subject)
     {
         var commonNames = subject.GetValueList(X509Name.CN);
-        var commonName = commonNames.Count > 0 ? commonNames[0]?.ToString() ?? "request" : "request";
-        var invalid = Path.GetInvalidFileNameChars();
-        var safeName = new string(commonName
-            .Select(c => invalid.Contains(c) || char.IsWhiteSpace(c) ? '_' : c)
-            .Take(60)
-            .ToArray());
+        var commonName = commonNames.Count > 0 ? commonNames[0]?.ToString() : null;
 
-        var baseName = $"scep-{DateTime.Now:yyyyMMdd-HHmmss}-{safeName}";
+        var baseName = OutputFolderName(commonName, DateTime.Now);
         var folder = Path.GetFullPath(Path.Combine(_options.OutputParent, baseName));
         for (var n = 2; Directory.Exists(folder); n++)
         {
@@ -182,6 +179,26 @@ public sealed class ScepEnrollment
         _outputFolder = folder;
         _messagesFolder = Path.Combine(folder, MessagesFolderName);
         Directory.CreateDirectory(_messagesFolder);
+    }
+
+    /// <summary>
+    /// The run folder's name: scep-&lt;date&gt;-&lt;time&gt;-&lt;CN&gt;, with characters that
+    /// aren't allowed in file names on Windows or Linux (and whitespace)
+    /// replaced by '_', and the CN shortened to 60 characters.
+    /// </summary>
+    internal static string OutputFolderName(string? commonName, DateTime now)
+    {
+        // Windows' list is the stricter one; use it on every OS so folder
+        // names are portable.
+        const string invalidOnWindows = "<>:\"/\\|?*";
+
+        var name = string.IsNullOrWhiteSpace(commonName) ? "request" : commonName;
+        var safeName = new string(name
+            .Select(c => char.IsControl(c) || char.IsWhiteSpace(c) || invalidOnWindows.Contains(c) ? '_' : c)
+            .Take(60)
+            .ToArray());
+
+        return $"scep-{now:yyyyMMdd-HHmmss}-{safeName}";
     }
 
     /// <summary>
@@ -219,12 +236,12 @@ public sealed class ScepEnrollment
         {
             ConsoleOutput.Info("Generating RSA 2048 transport key to sign the request...");
             var transportKey = KeyMaterial.GenerateRsa(2048, _random);
-            var transportCertificate = CryptoService.CreateSelfSigned(subject, transportKey, _random);
+            var transportCertificate = CsrBuilder.CreateSelfSigned(subject, transportKey, _random);
             return new ScepSigner(transportCertificate, transportKey.PrivateKey, transportKey.SignatureAlgorithm);
         }
 
         ConsoleOutput.Info("Building self-signed enrollment identity...");
-        var selfSigned = CryptoService.CreateSelfSigned(subject, requestKey, _random);
+        var selfSigned = CsrBuilder.CreateSelfSigned(subject, requestKey, _random);
         return new ScepSigner(selfSigned, requestKey.PrivateKey, requestKey.SignatureAlgorithm);
     }
 
@@ -322,7 +339,7 @@ public sealed class ScepEnrollment
 
         var namedPath = Path.Combine(
             Path.GetDirectoryName(responsePath)!,
-            $"{Path.GetFileNameWithoutExtension(responsePath)}-{result.Status}.der");
+            $"{Path.GetFileNameWithoutExtension(responsePath)}-{result.Status.Label()}.der");
         File.Move(responsePath, namedPath);
 
         ConsoleOutput.Detail($"Sent {RelativeToOutput(requestPath)}, response {RelativeToOutput(namedPath)} ({response.Length} bytes)");
@@ -348,13 +365,13 @@ public sealed class ScepEnrollment
         // a resent request carries the original CSR again.
         var pollMessageType = resend ? exchange.MessageType : ScepMessageTypes.CertPoll;
         var pollData = resend ? exchange.CsrBytes : new DerSequence(exchange.Ca.IssuerName, exchange.Subject).GetEncoded();
-        var pollChallenge = resend ? _options.Challenge : null;
+        var pollChallenge = resend && _options.OuterChallenge ? _options.Challenge : null;
         var pollName = resend ? $"{ScepMessageTypes.Name(exchange.MessageType)}-resend" : "CertPoll";
 
         var deadline = DateTime.UtcNow.AddSeconds(_options.PollTimeoutSeconds);
         var attempt = 0;
 
-        while (result.Status == "PENDING")
+        while (result.Status == ScepStatus.Pending)
         {
             var remaining = deadline - DateTime.UtcNow;
             if (remaining <= TimeSpan.Zero)
@@ -384,33 +401,42 @@ public sealed class ScepEnrollment
     {
         switch (result.Status)
         {
-            case "SUCCESS":
+            case ScepStatus.Success:
                 SaveIssued(result, requestKey);
                 return ExitCodes.Success;
 
-            case "FAILURE":
+            case ScepStatus.Failure:
                 ConsoleOutput.CertRepStatus(result);
                 return ExitCodes.Rejected;
 
-            case "PENDING":
+            case ScepStatus.Pending:
                 ConsoleOutput.Warn(_options.Poll
                     ? $"Still pending after {_options.PollTimeoutSeconds}s of polling (transaction {transactionId})."
                     : $"The request is pending approval (transaction {transactionId}); polling is off (--no-poll).");
-                ConsoleOutput.Detail("The request stays queued on the CA. This tool can't resume polling later, " +
-                                     "so once it's approved, collect the certificate from the CA, or re-run with a longer --poll-timeout.");
+                ConsoleOutput.ErrorDetail("The request stays queued on the CA. This tool can't resume polling later, " +
+                                          "so once it's approved, collect the certificate from the CA, or re-run with a longer --poll-timeout.");
                 return ExitCodes.Pending;
 
-            case "DECRYPT_FAILED":
+            case ScepStatus.DecryptFailed:
                 ConsoleOutput.Error("The CA reported success, but its response couldn't be decrypted.");
-                ConsoleOutput.Detail(result.DecryptError ?? "");
+                ConsoleOutput.ErrorDetail(result.DecryptError ?? "");
                 if (!_options.RsaTransport && !KeyMaterial.IsRsa(requestKey.PrivateKey) && !_options.IsRenewal)
                 {
-                    ConsoleOutput.Detail("Try again with --rsa-transport.");
+                    ConsoleOutput.ErrorDetail("Try again with --rsa-transport.");
                 }
                 return ExitCodes.Error;
 
+            case ScepStatus.NoMatchingCertificate:
+                ConsoleOutput.Error("The CA reported success, but none of the certificates it returned is for the requested key.");
+                foreach (var certificate in result.AllCertificates)
+                {
+                    ConsoleOutput.ErrorDetail($"Returned: {certificate.SubjectDN} (serial {certificate.SerialNumber.ToString(16).ToUpperInvariant()})");
+                }
+                ConsoleOutput.ErrorDetail("Nothing was saved. The full response is in the messages folder.");
+                return ExitCodes.Error;
+
             default:
-                ConsoleOutput.Error($"No issued certificate found in the response (status: {result.Status}).");
+                ConsoleOutput.Error($"No issued certificate found in the response (status: {result.Status.Label()}).");
                 return ExitCodes.Error;
         }
     }

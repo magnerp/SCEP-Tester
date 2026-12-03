@@ -1,11 +1,27 @@
-# Windows SCEP Tester
+# SCEP Tester
+
+[![Build and test](https://github.com/magnerp/Windows-SCEP-Tester/actions/workflows/build.yml/badge.svg)](https://github.com/magnerp/Windows-SCEP-Tester/actions/workflows/build.yml)
 
 A command-line client for testing certificate enrollment against a SCEP server
 (RFC 8894). It can request a new certificate, renew an existing one, and poll
 the CA while a request waits for approval. It either saves the issued
 certificate or tells you why the server refused it.
 
-Built with .NET 8 and BouncyCastle.
+Built with .NET 10 and BouncyCastle. Runs on Windows and Linux.
+
+This is a **lab and troubleshooting tool**, not a production enrollment client.
+See [Notes and limitations](#notes-and-limitations).
+
+### Feature status
+
+| Feature | Status |
+|---|---|
+| Enrollment with RSA keys (`PKCSReq`) | Tested against a real SCEP server |
+| Renewal (`RenewalReq`) | Tested against a real SCEP server |
+| EC keys | Experimental: covered by unit tests, not yet tested against a real server |
+| ML-DSA keys | Experimental: covered by unit tests, not yet tested against a real server |
+| Polling with `CertPoll` until the certificate is issued | Experimental: not yet tested against a server where polling works |
+| Linux | Experimental: built and unit-tested in CI, not yet tested against a real server |
 
 ## What it does
 
@@ -18,39 +34,45 @@ Built with .NET 8 and BouncyCastle.
    - the certificate being renewed (`--renew`).
 4. Encrypts the CSR to the CA/RA certificate (AES-128-CBC, or Triple DES if the
    server doesn't list AES), signs it and posts it as a `PKCSReq` or `RenewalReq`.
-5. If the CA answers `PENDING`, sends `CertPoll` requests until the certificate
-   is issued, rejected, or the poll timeout passes.
+5. If the CA answers `PENDING`, polls until the certificate is issued, rejected,
+   or the poll timeout passes.
 6. Parses the `CertRep`:
    - on success, decrypts it and saves the issued certificate and its key;
    - on failure, prints `pkiStatus`, the decoded `failInfo` and any reason
      text the server included.
 
-## Building
+## Getting it
 
-Requires the .NET 8 SDK.
+Every push builds single-file binaries for Windows (`win-x64`) and Linux
+(`linux-x64`). Download them from the **Artifacts** section of the latest
+successful run on the
+[Actions page](https://github.com/magnerp/Windows-SCEP-Tester/actions/workflows/build.yml).
+
+Or build it yourself; you need the .NET 10 SDK.
 
 Run from source:
 
 ```
-dotnet run -- --url "https://scep.example.com/scep" --enroll --subject "CN=test" --challenge "secret"
+dotnet run --project src/ScepTester -- --url "https://scep.example.com/scep" --enroll --subject "CN=test" --challenge prompt
 ```
 
 Single self-contained `.exe` (no .NET install needed on the target machine):
 
 ```
-dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
+dotnet publish src/ScepTester -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
 ```
 
-The output is `bin\Release\net8.0\win-x64\publish\ScepTester.exe`. If you get a
-small exe with many DLLs next to it, delete `bin` and `obj` and publish again.
+The output is `src\ScepTester\bin\Release\net10.0\win-x64\publish\ScepTester.exe`.
+If you get a small exe with many DLLs next to it, delete the `bin` and `obj`
+folders and publish again.
 
 ### Linux
 
-The tool also runs on Linux. Build it on any machine with the .NET 8 SDK
-(including Windows) by changing the target:
+Build for Linux on any machine with the .NET 10 SDK (including Windows) by
+changing the target:
 
 ```
-dotnet publish -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
+dotnet publish src/ScepTester -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
 ```
 
 | Target | For |
@@ -59,16 +81,13 @@ dotnet publish -c Release -r linux-x64 --self-contained true -p:PublishSingleFil
 | `linux-arm64` | ARM64 machines |
 | `linux-musl-x64` | Alpine Linux |
 
-Copy `bin/Release/net8.0/linux-x64/publish/ScepTester` to the Linux machine
-and run it:
+Copy `src/ScepTester/bin/Release/net10.0/linux-x64/publish/ScepTester` to the
+Linux machine and run it:
 
 ```
 chmod +x ScepTester
-./ScepTester --url "https://scep.example.com/scep" --enroll --subject "CN=test" --challenge "secret"
+./ScepTester --url "https://scep.example.com/scep" --enroll --subject "CN=test" --challenge prompt
 ```
-
-Alternatively, install the .NET 8 SDK on the Linux machine and use
-`dotnet run -- ...` from the repository folder.
 
 Differences from Windows:
 
@@ -88,10 +107,10 @@ Differences from Windows:
 ## Usage
 
 ```
-ScepTester.exe --url <url>                                Show the server's GetCACaps
-ScepTester.exe --url <url> --enroll --subject <dn> [...]  Enroll for a new certificate
-ScepTester.exe --url <url> --renew <cert> [...]           Renew an existing certificate
-ScepTester.exe --help                                     List all options
+ScepTester --url <url>                                Show the server's GetCACaps
+ScepTester --url <url> --enroll --subject <dn> [...]  Enroll for a new certificate
+ScepTester --url <url> --renew <cert> [...]           Renew an existing certificate
+ScepTester --help                                     List all options
 ```
 
 ### General options
@@ -102,11 +121,45 @@ ScepTester.exe --help                                     List all options
 | `--enroll` | Request a new certificate. Without it (and without `--renew`), the tool only prints `GetCACaps`. |
 | `--subject <dn>` | Subject, e.g. `"CN=host.example.com,O=Example,C=US"`. Required for new enrollments. |
 | `--dns <name>` | DNS Subject Alternative Name. Repeat it for several names. |
-| `--challenge <password>` | SCEP challenge password. |
-| `--pfx <password>` | Save the result as a password-protected `issued.pfx` instead of `issued.cer` plus an unencrypted `issued.key`. |
+| `--challenge <secret>` | SCEP challenge password. See [Passwords and other secrets](#passwords-and-other-secrets). |
+| `--outer-challenge` | Also send the challenge password as an unencrypted signed attribute. Off by default; see below. |
+| `--pfx <secret>` | Save the result as a password-protected `issued.pfx` instead of `issued.cer` plus an unencrypted `issued.key`. |
 | `--insecure` | Skip TLS certificate validation. For diagnosing connection problems only. |
+| `--http-timeout <secs>` | How long to wait for each server response. Default 100. |
 | `--out <folder>` | Where to create the per-request output folder. Default: the current folder. |
 | `--verbose` | Extra debug output, including the challenge password's bytes and full error details. |
+
+### Passwords and other secrets
+
+`--challenge`, `--pfx` and `--renew-password` take a secret. Each accepts:
+
+| Value | Meaning |
+|---|---|
+| `env:NAME` | Read it from environment variable `NAME`. **Recommended.** |
+| `prompt` | Ask for it when the tool runs, without echoing it. Piped input works too. |
+| `literal:TEXT` | Use `TEXT` as is; only needed if the password itself starts with `env:` or is `prompt`. |
+| anything else | Use the value as given. Supported, but the password then ends up in your shell history and is visible in process lists. |
+
+Windows (PowerShell):
+
+```
+$env:SCEP_CHALLENGE = Read-Host -MaskInput "Challenge"
+.\ScepTester.exe --url "https://scep.example.com/scep" --enroll --subject "CN=test" --challenge env:SCEP_CHALLENGE
+```
+
+Linux:
+
+```
+read -rs SCEP_CHALLENGE && export SCEP_CHALLENGE
+./ScepTester --url "https://scep.example.com/scep" --enroll --subject "CN=test" --challenge env:SCEP_CHALLENGE
+```
+
+**`--outer-challenge`.** The challenge password always goes inside the CSR,
+which is encrypted to the CA/RA, as RFC 8894 intends. Some servers instead
+read a copy from the request's signed attributes, which are **not encrypted**:
+anyone who can see the request can read it, and SCEP often runs over plain
+HTTP. So the tool only sends that copy with `--outer-challenge`. Use it if a
+server reports a challenge password mismatch even though the password is right.
 
 ### Key options
 
@@ -120,15 +173,15 @@ The default is RSA 2048.
 | `--ml-dsa-level <n>` | ML-DSA parameter set: `44`, `65` (default) or `87`. |
 | `--rsa-transport` | Sign the request with a separate throwaway RSA 2048 key instead of the new key. |
 
-**EC keys.** By default the request is signed with the EC key, so the CA has
-to accept ECDSA signatures and encrypt its response with ECDH. Many SCEP
-servers only handle RSA here. If yours fails with an EC key, add
+**EC keys (experimental).** By default the request is signed with the EC key,
+so the CA has to accept ECDSA signatures and encrypt its response with ECDH.
+Many SCEP servers only handle RSA here. If yours fails with an EC key, add
 `--rsa-transport`: the CSR still contains (and is signed by) the EC key, but
 the SCEP envelope uses RSA.
 
-**ML-DSA keys.** ML-DSA can only sign, not decrypt, so `--rsa-transport` is
-switched on automatically for new ML-DSA enrollments. Very few SCEP servers
-support ML-DSA yet, so expect most to reject these requests.
+**ML-DSA keys (experimental).** ML-DSA can only sign, not decrypt, so
+`--rsa-transport` is switched on automatically for new ML-DSA enrollments. Very
+few SCEP servers support ML-DSA yet, so expect most to reject these requests.
 
 ### Renewal
 
@@ -139,7 +192,7 @@ RFC 8894 describes. The CA encrypts its response to that certificate's key.
 |---|---|
 | `--renew <file>` | The certificate to renew: PEM or DER, or a `.pfx`/`.p12` containing the certificate and key. |
 | `--renew-key <file>` | The certificate's unencrypted PEM private key. Not needed with a PFX. |
-| `--renew-password <pw>` | The PFX password. |
+| `--renew-password <secret>` | The PFX password. |
 | `--reuse-key` | Keep the existing key instead of generating a new one (RFC 8894 recommends a new key). |
 
 The subject and DNS names default to the existing certificate's; `--subject`
@@ -150,8 +203,8 @@ password is optional for renewal.
 The tool's own output works as renewal input:
 
 ```
-ScepTester.exe --url "https://scep.example.com/scep" --renew scep-20261203-142200-test.local\issued.cer --renew-key scep-20261203-142200-test.local\issued.key
-ScepTester.exe --url "https://scep.example.com/scep" --renew scep-20261203-142200-test.local\issued.pfx --renew-password "PfxPassword1" --pfx "NewPfxPassword1"
+ScepTester --url "https://scep.example.com/scep" --renew scep-20261203-142200-test.local/issued.cer --renew-key scep-20261203-142200-test.local/issued.key
+ScepTester --url "https://scep.example.com/scep" --renew scep-20261203-142200-test.local/issued.pfx --renew-password env:OLD_PFX --pfx env:NEW_PFX
 ```
 
 The server must support renewal. It should list `Renewal` in `GetCACaps`; the
@@ -174,6 +227,10 @@ certificate until the CA issues or rejects the certificate.
 RFC 8894 only describes polling with `CertPoll`, so whether a server treats a
 re-sent request as a status check depends on the server.
 
+Polling only happens while the tool is running. The keys exist only in memory,
+so you can't resume polling from a later run. If approval may take a long
+time, use a longer `--poll-timeout`.
+
 #### AppViewX: polling isn't supported
 
 Neither polling method works with AppViewX at the moment:
@@ -192,20 +249,16 @@ download the certificate from the AppViewX console. The tool doesn't save the
 private key of a request that stays pending, so a certificate downloaded later
 can't be paired with a key from this tool.
 
-Polling only happens while the tool is running. The keys exist only in memory,
-so you can't resume polling from a later run. If approval may take a long
-time, use a longer `--poll-timeout`.
-
 ### Examples
 
 ```
-ScepTester.exe --url "https://scep.example.com/scep" --enroll --subject "CN=test-scep.local" --dns test-scep.local --challenge "secret" --pfx "PfxPassword1"
+ScepTester --url "https://scep.example.com/scep" --enroll --subject "CN=test-scep.local" --dns test-scep.local --challenge env:SCEP_CHALLENGE --pfx prompt
 
-ScepTester.exe --url "https://scep.example.com/scep" --enroll --subject "CN=test-scep.local" --challenge "secret" --key-size 4096
+ScepTester --url "https://scep.example.com/scep" --enroll --subject "CN=test-scep.local" --challenge env:SCEP_CHALLENGE --key-size 4096
 
-ScepTester.exe --url "https://scep.example.com/scep" --enroll --subject "CN=test-scep.local" --challenge "secret" --key-type ec --curve P-384 --rsa-transport
+ScepTester --url "https://scep.example.com/scep" --enroll --subject "CN=test-scep.local" --challenge env:SCEP_CHALLENGE --key-type ec --curve P-384 --rsa-transport
 
-ScepTester.exe --url "https://scep.example.com/scep" --enroll --subject "CN=test-scep.local" --challenge "secret" --poll-interval 60 --poll-timeout 3600
+ScepTester --url "https://scep.example.com/scep" --enroll --subject "CN=test-scep.local" --challenge env:SCEP_CHALLENGE --poll-interval 60 --poll-timeout 3600
 ```
 
 ### Exit codes
@@ -213,9 +266,11 @@ ScepTester.exe --url "https://scep.example.com/scep" --enroll --subject "CN=test
 | Code | Meaning |
 |---|---|
 | 0 | Certificate issued (or `GetCACaps` printed). |
-| 1 | Error: bad options, connection or HTTP failure, unreadable response. |
+| 1 | Error: bad options, connection or HTTP failure, unreadable or unusable response. |
 | 2 | The CA rejected the request (`FAILURE`). |
 | 3 | Still pending when polling stopped. |
+
+Progress goes to standard output; warnings and errors go to standard error.
 
 ## Output files
 
@@ -225,11 +280,11 @@ folder itself only holds the result; everything else from the exchange is in
 its `messages` subfolder, numbered in the order it happened:
 
 ```
-scep-20261203-142200-test-scep-new.local\
+scep-20261203-142200-test-scep-new.local/
     issued.cer                      issued certificate (PEM), on success
     issued.key                      private key, on success without --pfx
     issued.pfx                      certificate + key, on success with --pfx
-    messages\
+    messages/
         01-GetCACaps.txt            server capabilities
         02-GetCACert.der            CA/RA certificate(s) as returned
         03-CSR.der                  the CSR, before encryption
@@ -239,9 +294,9 @@ scep-20261203-142200-test-scep-new.local\
         07-CertRep-SUCCESS.der
 ```
 
-Responses are named `CertRep-SUCCESS`, `-FAILURE`, `-PENDING`, `-EMPTY` or
-`-DECRYPT_FAILED`; a response that couldn't be parsed at all keeps the plain
-name `CertRep.der`.
+Responses are named `CertRep-SUCCESS`, `-FAILURE`, `-PENDING`, `-EMPTY`,
+`-DECRYPT_FAILED` or `-NO_MATCH`; a response that couldn't be parsed at all
+keeps the plain name `CertRep.der`.
 
 `issued.key` is unencrypted PKCS#8 PEM (`BEGIN PRIVATE KEY`). Delete it when
 you are done testing, or use `--pfx`. The `.gitignore` keeps these folders out
@@ -254,20 +309,21 @@ import ML-DSA keys yet, but other tools can read them.
 The `.der` files can be inspected with OpenSSL:
 
 ```
-openssl asn1parse -inform DER -in messages\05-CertRep-PENDING.der
-openssl req -inform DER -in messages\03-CSR.der -noout -text
+openssl asn1parse -inform DER -in messages/05-CertRep-PENDING.der
+openssl req -inform DER -in messages/03-CSR.der -noout -text
 ```
 
 ## Troubleshooting
 
 - **TLS/SSL error on connect**: the server certificate is probably issued by
   an internal CA your machine doesn't trust. Import that root CA into the
-  Windows trusted root store. `--insecure` confirms the cause but is not a fix.
+  trusted root store. `--insecure` confirms the cause but is not a fix.
 - **HTTP error (e.g. 500)**: the tool prints the status code and the body the
   server returned.
+- **The server doesn't answer in time**: raise `--http-timeout`.
 - **`CA/RA returned FAILURE`**: read the `Reason given by server` line; it
-  usually names the problem directly (for example a challenge password
-  mismatch).
+  usually names the problem directly. For a challenge password mismatch with
+  a password you know is right, try `--outer-challenge`.
 - **FAILURE while polling, with a Java exception in the reason**: the server's
   `CertPoll` handling is broken. The request may still be pending on the
   server; approve it there. On AppViewX, see
@@ -276,17 +332,48 @@ openssl req -inform DER -in messages\03-CSR.der -noout -text
 - **`The CA reported success, but its response couldn't be decrypted`**: the
   server encrypted its response in a way the signing key can't open. With an EC
   key, retry with `--rsa-transport`.
+- **`none of the certificates it returned is for the requested key`**: the
+  server answered SUCCESS with certificates that don't belong to the key the
+  tool generated. Nothing is saved; the response is in the `messages` folder.
+
+## Development
+
+```
+dotnet build ScepTester.slnx
+dotnet test ScepTester.slnx
+```
+
+The unit tests run without a server: a small in-memory CA and RA open the
+tool's requests and answer them, covering every key type, the CSR encoding,
+PEM and PFX round trips, CA certificate selection, and SUCCESS, FAILURE,
+PENDING, ECDH-encrypted and mismatched responses. The
+[GitHub Actions workflow](.github/workflows/build.yml) builds, tests and
+publishes the binaries on Windows and Linux for every push.
+
+Don't add saved responses from real servers as test data: they contain your
+organization's certificates and hostnames.
 
 ## Notes and limitations
 
-- The challenge password is sent inside the encrypted CSR and also as a signed,
-  unencrypted attribute on the outer message, because some servers read that
-  copy. TLS still protects it in transit.
-- `--verbose` prints the challenge password's length and bytes, which helps
-  catch hidden characters but puts the password in your console history.
+This is a lab and troubleshooting tool. In particular:
+
+- **Server responses aren't verified.** The tool doesn't check the RA/CA's
+  signature on a `CertRep`, or that the response's nonce and transaction ID
+  match the request.
+- **The CA/RA certificate isn't authenticated.** RFC 8894 expects the client to
+  check the certificate from `GetCACert` out of band (for example by its
+  fingerprint); this tool trusts whatever the server sends. Over plain HTTP,
+  someone in the path could substitute their own RA certificate, read the
+  request, or hand back a certificate of their choosing.
+- `--outer-challenge` sends the challenge password unencrypted, and `--verbose`
+  prints its bytes; see [Passwords and other secrets](#passwords-and-other-secrets).
 - Requests can only be encrypted to an RSA CA/RA certificate.
 - If the CA encrypts its response with the challenge password
   (`PasswordRecipientInfo`) rather than to the signing key, the tool can't
   decrypt it.
 - Encrypted PEM keys aren't supported as renewal input; use a PFX instead.
 - Requests are sent with HTTP POST only.
+
+## License
+
+[MIT](LICENSE)

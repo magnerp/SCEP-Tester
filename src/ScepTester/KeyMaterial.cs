@@ -243,7 +243,7 @@ public static class KeyMaterial
 
         if (privateKey is RsaKeyParameters or ECPrivateKeyParameters)
         {
-            using var publicOnly = new System.Security.Cryptography.X509Certificates.X509Certificate2(certificate.GetEncoded());
+            using var publicOnly = System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadCertificate(certificate.GetEncoded());
             System.Security.Cryptography.X509Certificates.X509Certificate2 withKey;
 
             if (privateKey is RsaKeyParameters)

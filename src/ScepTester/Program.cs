@@ -12,7 +12,7 @@ internal static class Program
         catch (CliException ex)
         {
             ConsoleOutput.Error(ex.Message);
-            ConsoleOutput.Detail("Run with --help to see all options.");
+            ConsoleOutput.ErrorDetail("Run with --help to see all options.");
             return ExitCodes.Error;
         }
 
@@ -22,7 +22,7 @@ internal static class Program
             return ExitCodes.Success;
         }
 
-        var client = new ScepHttpClient(options.Insecure);
+        var client = new ScepHttpClient(options.Insecure, TimeSpan.FromSeconds(options.HttpTimeoutSeconds));
 
         try
         {
@@ -45,14 +45,20 @@ internal static class Program
             ConsoleOutput.Error($"Couldn't reach the server: {ex.Message}");
             if (ex.InnerException != null)
             {
-                ConsoleOutput.Detail(ex.InnerException.Message);
+                ConsoleOutput.ErrorDetail(ex.InnerException.Message);
             }
 
             if (!options.Insecure && ex.InnerException is System.Security.Authentication.AuthenticationException)
             {
-                ConsoleOutput.Detail("The server's TLS certificate isn't trusted. Import its root CA, or use --insecure to confirm.");
+                ConsoleOutput.ErrorDetail("The server's TLS certificate isn't trusted. Import its root CA, or use --insecure to confirm.");
             }
 
+            return ExitCodes.Error;
+        }
+        catch (TaskCanceledException) when (!options.Verbose)
+        {
+            ConsoleOutput.Error($"The server didn't answer within {options.HttpTimeoutSeconds} seconds.");
+            ConsoleOutput.ErrorDetail("Use --http-timeout to wait longer.");
             return ExitCodes.Error;
         }
         catch (Exception ex)
@@ -60,11 +66,11 @@ internal static class Program
             ConsoleOutput.Error(ex.Message);
             if (options.Verbose)
             {
-                Console.WriteLine(ex);
+                Console.Error.WriteLine(ex);
             }
             else
             {
-                ConsoleOutput.Detail("Run with --verbose for the full error.");
+                ConsoleOutput.ErrorDetail("Run with --verbose for the full error.");
             }
 
             return ExitCodes.Error;
